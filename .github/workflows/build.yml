@@ -55,6 +55,11 @@ jobs:
           python -m compileall -q .
           if ($LASTEXITCODE -ne 0) { throw 'Source compilation failed' }
 
+      - name: Test terminal protocol compatibility
+        run: |
+          python -m unittest discover -s tests -v
+          if ($LASTEXITCODE -ne 0) { throw 'Terminal protocol tests failed' }
+
       - name: Check application installation
         shell: pwsh
         env:

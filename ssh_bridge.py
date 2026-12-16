@@ -5,7 +5,7 @@ import json
 import socket
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Callable
 
 try:
@@ -20,7 +20,8 @@ except ImportError:  # pragma: no cover
     WebSocketTimeoutException = None
 
 from config import AgentConfig, CONFIG_PATH
-from komari_client import KomariClient, TERMINAL_WAITING_MESSAGE
+from komari_client import KomariClient
+from terminal_protocol import RETENTION_SECONDS, TerminalProtocol
 from sftp_backend import sftp_subsystem_args
 
 
@@ -64,22 +65,46 @@ class TerminalBridge:
         self.log = log
         self.stop_event = threading.Event()
         self.ws = None
-        self._ws_reattached = False
+        self._protocol = TerminalProtocol()
+        self._resume_deadline: float | None = None
         self.channel = None
-        self._ws_lock = threading.Lock()
+        self._ws_lock = threading.RLock()
         self._reconnect_lock = threading.Lock()
         self.remote_request_id = ""
         self.reconnect_attempts = 0
         self._close_notified = False
 
+    def _connect_socket(self, code: str, **options: Any):
+        client = KomariClient(self.config)
+        ws = None
+        try:
+            ws = client.connect_terminal(
+                self.uuid, code, client_id=self._protocol.client_id, **options
+            )
+            ws.settimeout(2)
+            return ws
+        except Exception:
+            self._close_socket(ws)
+            raise
+        finally:
+            session = getattr(client, "session", None)
+            if session is not None:
+                try:
+                    session.close()
+                except Exception:
+                    pass  # HTTP 清理失败不应让已打开的 WebSocket 失去接管者。
+
     def run(self, channel) -> None:
         self.channel = channel
-        client = KomariClient(self.config)
         self.log(f"连接远端终端: {self.uuid}")
-        self.ws = client.connect_terminal(self.uuid, self.config.terminal_2fa_code)
-        self.ws.settimeout(2)
-        self.log("远端 WebSocket 已连接")
-        self.send_resize(self.cols, self.rows)
+        ws = self._connect_socket(self.config.terminal_2fa_code)
+        with self._ws_lock:
+            if self.stop_event.is_set():
+                self._close_socket(ws, stop_type=self._protocol.stop_type)
+                return
+            self._protocol.begin_socket()
+            self.ws = ws
+        self.log("远端 WebSocket 已连接，等待终端就绪")
 
         ws_thread = threading.Thread(target=self._ws_to_ssh, name="ws-to-ssh", daemon=True)
         heartbeat_thread = threading.Thread(
@@ -99,14 +124,9 @@ class TerminalBridge:
         self.stop_event.set()
         with self._ws_lock:
             ws, self.ws = self.ws, None
-        if ws is not None and self.remote_request_id and not self._close_notified:
-            # 主动告知面板结束会话，避免它把已停用的终端再保留整个粘性窗口等待重挂。
+            stop_type = None if self._close_notified else self._protocol.stop_type
             self._close_notified = True
-            try:
-                ws.send(json.dumps({"type": "close"}), opcode=ABNF.OPCODE_TEXT)
-            except Exception:
-                pass
-        self._close_socket(ws)
+        self._close_socket(ws, stop_type=stop_type)
         channel = self.channel
         if channel is not None:
             try:
@@ -115,9 +135,15 @@ class TerminalBridge:
                 pass
 
     @staticmethod
-    def _close_socket(ws) -> None:
+    def _close_socket(ws, *, stop_type: str | None = None) -> None:
         if ws is None:
             return
+        if stop_type is not None:
+            # 本地主动停止时即使尚未收到 request_id，也要通知面板结束会话。
+            try:
+                ws.send(json.dumps({"type": stop_type}), opcode=ABNF.OPCODE_TEXT)
+            except Exception:
+                pass
         try:
             ws.abort()
         except Exception:
@@ -133,38 +159,59 @@ class TerminalBridge:
             pass
 
     def send_resize(self, cols: int, rows: int) -> None:
-        self.cols = max(20, int(cols or self.cols))
-        self.rows = max(8, int(rows or self.rows))
-        if self.ws is None:
-            return  # 重连期间只记住新尺寸，重挂成功后由 _reconnect 统一同步。
-        payload = json.dumps({"type": "resize", "cols": self.cols, "rows": self.rows})
-        self._send_text(payload)
-        self.log(f"窗口大小同步: {self.cols}x{self.rows}")
+        with self._ws_lock:
+            self.cols = max(20, int(cols or self.cols))
+            self.rows = max(8, int(rows or self.rows))
+            if self.ws is None or self._protocol.waiting or self.stop_event.is_set():
+                return  # 等待 ready 时只保留最新尺寸。尚无 Agent 的面板会丢弃 resize。
+            payload = json.dumps({"type": "resize", "cols": self.cols, "rows": self.rows})
+            if self._send_text(payload):
+                self.log(f"窗口大小同步: {self.cols}x{self.rows}")
 
     def _ssh_to_ws(self) -> None:
         self.channel.settimeout(0.5)
+        pending = b""
         while not self.stop_event.is_set():
-            if self.ws is None:
-                # 重连期间不读取通道，让按键留在 SSH 缓冲区，重挂后按原顺序送达。
-                if self.stop_event.wait(0.2):
+            with self._ws_lock:
+                blocked = self.ws is None or self._protocol.waiting
+            if blocked:
+                # 不主动消费 SSH 缓冲；若 recv 与 abort 交错，最多保留一块尚未尝试发送的输入。
+                if getattr(self.channel, "closed", False) is True or self.stop_event.wait(0.1):
                     return
                 continue
-            try:
-                data = self.channel.recv(8192)
-            except socket.timeout:
-                continue
-            except Exception as exc:
-                self.log(f"SSH 读取结束: {exc}")
-                break
-            if not data:
-                break
-            if self._send_binary(data):
-                self.log(f"IN  SSH -> WS  {len(data)} bytes  {preview_bytes(data)}")
+            if not pending:
+                try:
+                    pending = self.channel.recv(8192)
+                except socket.timeout:
+                    continue
+                except Exception as exc:
+                    self.log(f"SSH 读取结束: {exc}")
+                    break
+                if not pending:
+                    break
+            with self._ws_lock:
+                ws = self.ws
+                if ws is None or self._protocol.waiting or self.stop_event.is_set():
+                    continue
+                sent = self._send_binary(pending)
+            if sent:
+                self.log(f"IN  SSH -> WS  {len(pending)} bytes  {preview_bytes(pending)}")
+            else:
+                self.log("输入发送失败，状态不确定，不自动重发")
+                if not self._handle_disconnect("终端输入发送失败", ws):
+                    break
+            pending = b""
 
     def _ws_to_ssh(self) -> None:
         while not self.stop_event.is_set():
             with self._ws_lock:
                 ws = self.ws
+                resume_expired = (self._resume_deadline is not None
+                                  and time.monotonic() >= self._resume_deadline)
+                if ws is not None and (self._protocol.expired() or resume_expired):
+                    self.stop_event.set()
+                    self.log("等待远端终端就绪超时，终端已结束")
+                    break
             if ws is None:
                 # 重连期间由 _reconnect 持有控制权；这里等待它交接新的连接。
                 if self.stop_event.wait(0.2):
@@ -187,21 +234,33 @@ class TerminalBridge:
             if opcode not in {ABNF.OPCODE_TEXT, ABNF.OPCODE_BINARY} or not message:
                 continue
             raw = message.encode("utf-8", errors="replace") if isinstance(message, str) else bytes(message)
-            control = self._control_frame(raw) if opcode == ABNF.OPCODE_TEXT else None
             with self._ws_lock:
-                if ws is not self.ws:
+                if ws is not self.ws or self.stop_event.is_set():
                     continue
-                if self._ws_reattached and opcode == ABNF.OPCODE_TEXT and raw == TERMINAL_WAITING_MESSAGE:
-                    continue
-                if control is not None:
-                    if set(control) == {"request_id"}:
-                        self._remember_request_id(str(control["request_id"]))
-                        continue
-            if control is not None:
-                if control.get("type") == "close":
-                    if not self._handle_disconnect("远端已关闭会话", ws):
+                waiting = self._protocol.waiting
+                kind, request_id = self._protocol.consume(opcode, raw)
+                if kind == "terminate":
+                    self._close_notified = True  # 终态：不重连，也不向面板回送结束帧。
+                    self.stop_event.set()
+                    self.log("远端已终止会话")
+                    break
+                if kind == "assigned" and request_id:
+                    if self.remote_request_id and request_id != self.remote_request_id:
+                        self._close_notified = True
+                        self.stop_event.set()
+                        self.log("远端返回了不同的终端会话标识，已停止桥接")
                         break
-                continue  # 其余协议帧（例如尺寸回执）不属于终端输出。
+                    self._remember_request_id(request_id)
+                if kind == "abort":
+                    self.log("远端 Agent 暂时断开，等待原连接恢复")
+                if waiting and not self._protocol.waiting:
+                    self._resume_deadline = None
+                    self.send_resize(self.cols, self.rows)
+                    self.log("远端终端已就绪")
+            if kind == "legacy_close" and not self._handle_disconnect("远端已关闭会话", ws):
+                break
+            if kind != "data":
+                continue
             try:
                 self.channel.sendall(raw)
                 self.log(f"OUT WS  -> SSH {len(raw)} bytes  {preview_bytes(raw)}")
@@ -210,20 +269,9 @@ class TerminalBridge:
                 break
         self.stop_event.set()
 
-    @staticmethod
-    def _control_frame(raw: bytes) -> dict[str, Any] | None:
-        """识别面板插入终端流的 JSON 控制帧，避免把协议帧当成终端输出。"""
-        if not raw.startswith(b"{"):
-            return None
-        try:
-            payload = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError):
-            return None
-        return payload if isinstance(payload, dict) else None
-
     def _remember_request_id(self, request_id: str) -> None:
         request_id = request_id.strip()
-        if not request_id:
+        if not request_id or self.remote_request_id == request_id:
             return
         self.remote_request_id = request_id
         if int(getattr(self.config, "ssh_sticky_minutes", 0) or 0):
@@ -239,6 +287,8 @@ class TerminalBridge:
             with self._ws_lock:
                 if ws is not None and ws is not self.ws:
                     return True
+                if self.stop_event.is_set():
+                    return False
             minutes = int(getattr(self.config, "ssh_sticky_minutes", 0) or 0)
             request_id = self.remote_request_id
             if not minutes or not request_id:
@@ -252,41 +302,41 @@ class TerminalBridge:
         """在粘性窗口内退避重连并重挂原终端；成功返回 True。"""
         with self._ws_lock:
             stale, self.ws = self.ws, None
+            # 升级成功不等于终端就绪；反复升级后立即断开不能重置整个粘性窗口。
+            if self._resume_deadline is None:
+                seconds = minutes * 60
+                if self._protocol.modern:
+                    seconds = min(seconds, RETENTION_SECONDS)
+                self._resume_deadline = time.monotonic() + seconds
+            deadline = self._resume_deadline
         self._close_socket(stale)
         self.log("会话断开，正在重建连接")
-        deadline = time.monotonic() + minutes * 60
         delay = 1.0
         while not self.stop_event.is_set():
-            if time.monotonic() >= deadline:
-                self.log(f"会话重建超时（{minutes} 分钟），终端已结束")
+            if self.stop_event.wait(min(delay, max(0, deadline - time.monotonic()))):
                 return False
-            if self.stop_event.wait(delay):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self.log("会话重建超时，终端已结束")
                 return False
             delay = min(delay * 2, 15.0)
-            client = KomariClient(self.config)
             try:
-                ws = client.connect_terminal(self.uuid, "", timeout=20, request_id=request_id)
+                ws = self._connect_socket("", timeout=min(20, remaining), request_id=request_id)
             except Exception as exc:
                 self.reconnect_attempts += 1
                 status = getattr(exc, "status_code", None)
-                if isinstance(status, int) and status in {401, 403, 404}:
+                if isinstance(status, int) and status in {400, 401, 403, 404, 409}:
                     self.log("远端会话已结束，无法重连")
                     return False
                 continue
-            finally:
-                session = getattr(client, "session", None)
-                if session is not None:
-                    session.close()
-            ws.settimeout(2)
             with self._ws_lock:
-                if self.stop_event.is_set():
-                    self._close_socket(ws)
+                if self.stop_event.is_set() or time.monotonic() >= deadline:
+                    self._close_socket(ws, stop_type=self._protocol.stop_type)
                     return False
+                self._protocol.begin_socket(reattached=True)
                 self.ws = ws
-                self._ws_reattached = True
             self.reconnect_attempts += 1
-            self.log(f"当前会话已重建，终端继续可用（第 {self.reconnect_attempts} 次尝试）")
-            self.send_resize(self.cols, self.rows)
+            self.log(f"WebSocket 已重连，等待远端就绪（第 {self.reconnect_attempts} 次尝试）")
             return True
         return False
 
@@ -297,26 +347,27 @@ class TerminalBridge:
             if ws is None:
                 continue  # 重连期间不发心跳，重挂成功后自动恢复。
             payload = json.dumps(
-                {"type": "heartbeat", "timestamp": datetime.utcnow().isoformat() + "Z"}
+                {"type": "heartbeat", "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")}
             )
             if not self._send_text(payload, ws=ws) and not self._handle_disconnect("心跳发送失败", ws):
+                self.stop_event.set()
                 return
 
     def _send_binary(self, data: bytes) -> bool:
         with self._ws_lock:
             ws = self.ws
-            if ws is None:
+            if ws is None or self._protocol.waiting or self.stop_event.is_set():
                 return False
             try:
                 ws.send(data, opcode=ABNF.OPCODE_BINARY)
                 return True
             except Exception:
-                return False  # 掉线判定统一交给读取侧，避免两处各自重连。
+                return False
 
     def _send_text(self, text: str, *, ws: Any = None) -> bool:
         with self._ws_lock:
             ws = self.ws if ws is None else ws
-            if ws is None or ws is not self.ws:
+            if ws is None or ws is not self.ws or self.stop_event.is_set():
                 return False
             try:
                 ws.send(text, opcode=ABNF.OPCODE_TEXT)

@@ -148,21 +148,22 @@ ssh -tt -p 12298 assist@127.0.0.1
 
 远端节点或面板网络短暂中断时，窗口不会立刻结束，而是进入“重连中”：程序在粘性重连时限
 （默认 5 分钟，可在设置中调整，0 表示关闭）内退避重试，并用面板的会话标识重挂同一个终端。
-重挂不需要新的 2FA 验证码。
+重挂不需要新的 2FA 验证码。Komari 1.6.2 面板最多保留约 5 分钟；更大的客户端设置不会延长面板保留时间。
 
 - 界面与 `list_connections` / `get_connection` 中的状态为 `reconnecting`，列表里标黄，终端窗口状态栏显示“重连中”。
 - `list_connections`、`get_connection` 和 `send_and_read` 返回 `status_message="连接断开，正在自动重连..."`。
-  重连期间发送文本、按键或调整尺寸也会明确提示等待原连接恢复；应保留 `connection_id`，不要新建窗口。
+  连接中或重连期间，文本和按键会明确提示等待；调整尺寸会保存最新值，待就绪再同步。应保留 `connection_id`，不要新建窗口。
 - 输入或心跳发送先发现断线时，同样启动粘性重连。失败的输入不会自动重放；连接恢复后先检查输出，避免重复执行。
 - 重挂期间过滤面板发出的完整 TEXT 提示帧 `等待被控端连接 waiting for agent...\n`，不写入 MCP 输出或转发到 SSH。
   首次连接提示仍保留；正常 PTY 的 BINARY 输出、包含相似文字的命令输出均保留。
+- Komari 1.6.2 在面板发送 `ready` 后才允许输入；面板发 `abort` 时保留仍打开的 WebSocket 并继续心跳，发 `terminate` 时结束，不再重挂。旧面板继续使用原有握手。
 - 重连成功后状态回到 `connected`，`reconnect_attempts` 记录累计尝试次数；输出游标与已保留的输出不变。
-- 超过时限、或面板已回收会话（例如远端 shell 已退出）时，窗口转为 `error` 并给出原因。
+- 超过时限会显示错误原因；面板明确结束会话时显示已断开。
 - 主动“断开终端”会通知面板结束会话，不会进入重连。
 
 本地 SSH 反代端口使用同一套粘性机制，时限由 `[ssh]` 节的 `ssh_sticky_minutes` 控制
 （默认 5 分钟，0 表示关闭）。重连过程会写入该服务器的日志流：掉线时记录
-“会话断开，正在重建连接”，重挂成功后记录“当前会话已重建”。
+“会话断开，正在重建连接”，终端恢复后记录“远端终端已就绪”。
 
 ## MCP 原生文件管理
 
@@ -236,11 +237,13 @@ scp -P 12296 ./local.bin root@127.0.0.1:/tmp/remote.bin
 ```powershell
 $ErrorActionPreference = 'Stop'
 python -m pip install -r requirements.txt
+python -m unittest discover -s tests -v
+if ($LASTEXITCODE -ne 0) { throw 'Terminal protocol tests failed' }
 python main.py --check-mcp
 if ($LASTEXITCODE -ne 0) { throw 'Application installation check failed' }
 ```
 
-CI 执行源码编译、程序安装自检、Windows EXE 构建及打包后自检。仓库不包含独立测试脚本；实际面板的认证、2FA、文件操作和网络连通性仍需用本机配置连接验证。
+CI 执行源码编译、新旧终端协议回归测试、程序安装自检、Windows EXE 构建及打包后自检。协议回归测试使用模拟 WebSocket；实际面板的认证、2FA、文件操作及网络环境应另行验证。
 
 源码或 EXE 均支持 `--check-mcp`：验证 Qt 加载、隐藏窗口渲染，再在本机临时端口验证 MCP 依赖、鉴权和工具发现，不连接面板，不生成配置文件，成功退出码为 0。可加 `--check-mcp-report <文件路径>` 将结果写入 UTF-8 文件；Qt DLL 等依赖导入失败也会写入报告。
 

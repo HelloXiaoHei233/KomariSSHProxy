@@ -9,11 +9,7 @@ import requests
 import websocket
 
 from config import AgentConfig, normalize_base_url
-
-
-# Komari emits this exact TEXT frame while reattaching a browser to an agent.
-# Agent/PTY output uses BINARY frames, even when it contains the same text.
-TERMINAL_WAITING_MESSAGE = "等待被控端连接 waiting for agent...\n".encode("utf-8")
+from terminal_protocol import WAITING_MESSAGE as TERMINAL_WAITING_MESSAGE
 
 
 class KomariError(RuntimeError):
@@ -97,7 +93,7 @@ class KomariClient:
         # Komari 1.5.0–1.5.1 exposed /api/admin/settings/xtermjs. It was
         # removed in 1.6.0 (upstream commit 68c284d); 1.6.x returns SPA HTML
         # for that missing GET route. Terminal preferences are not auth checks.
-        # /api/admin/client/list is protected and present in 1.5.0–1.6.1;
+        # /api/admin/client/list is protected and present in 1.5.0–1.6.2;
         # use it directly on both versions, retaining the administrator check.
         return self.get_clients()
 
@@ -152,8 +148,8 @@ class KomariClient:
         return result if isinstance(result, dict) else {}
 
     def connect_terminal(self, uuid: str, two_fa_code: str = "", timeout: float = 20,
-                         request_id: str = ""):
-        url = self.terminal_ws_url(uuid, two_fa_code, request_id)
+                         request_id: str = "", *, client_id: str = ""):
+        url = self.terminal_ws_url(uuid, two_fa_code, request_id, client_id=client_id)
         referer = f"{self.base_url}/terminal?uuid={quote(uuid)}"
         headers = [
             f"User-Agent: {self.config.user_agent}",
@@ -175,16 +171,19 @@ class KomariClient:
         ws.settimeout(None)
         return ws
 
-    def terminal_ws_url(self, uuid: str, two_fa_code: str = "", request_id: str = "") -> str:
+    def terminal_ws_url(self, uuid: str, two_fa_code: str = "", request_id: str = "",
+                        *, client_id: str = "") -> str:
         parsed = urlparse(self.base_url)
         ws_scheme = "wss" if parsed.scheme == "https" else "ws"
         path = f"/api/admin/client/{quote(uuid)}/terminal"
         # 带 request_id 时面板会把连接重挂到既有会话，且不再要求新的 2FA 验证码。
         query: dict[str, str] = {}
-        if two_fa_code.strip():
+        if two_fa_code.strip() and not request_id.strip():
             query["2fa_code"] = two_fa_code.strip()
         if request_id.strip():
             query["request_id"] = request_id.strip()
+        if client_id.strip():
+            query["client_id"] = client_id.strip()
         suffix = "?" + urlencode(query) if query else ""
         return f"{ws_scheme}://{parsed.netloc}{path}{suffix}"
 
