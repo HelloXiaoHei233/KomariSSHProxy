@@ -589,6 +589,7 @@ class ProxyPage(QtWidgets.QWidget):
         self.back_btn.clicked.connect(self.back_requested.emit)
         self.title = QtWidgets.QLabel("SSH 反代")
         self.title.setObjectName("PageTitle")
+        self.title.setTextFormat(QtCore.Qt.TextFormat.PlainText)
         self.state_label = ClickableLabel("未启动")
         self.state_label.setObjectName("StatusPill")
         self.state_label.clicked.connect(self.runtime_list_requested.emit)
@@ -599,6 +600,11 @@ class ProxyPage(QtWidgets.QWidget):
         self.traffic_label = QtWidgets.QLabel("-")
         self.detail_label = QtWidgets.QLabel("-")
         self.detail_label.setObjectName("Muted")
+        self.node_telemetry_label = QtWidgets.QLabel()
+        self.node_telemetry_label.setObjectName("Muted")
+        self.node_telemetry_label.setTextFormat(QtCore.Qt.TextFormat.PlainText)
+        self.node_telemetry_label.setWordWrap(True)
+        self.node_telemetry_label.hide()
 
         self.log_view = AppPlainTextEdit()
         self.log_view.setReadOnly(True)
@@ -675,6 +681,7 @@ class ProxyPage(QtWidgets.QWidget):
         traffic_layout.addWidget(self.traffic_label)
         traffic_layout.addWidget(self.detail_label)
         metrics.addWidget(traffic_card, 0, 3)
+        metrics.addWidget(self.node_telemetry_label, 1, 0, 1, 4)
 
         log_card = card_frame()
         log_layout = QtWidgets.QVBoxLayout(log_card)
@@ -753,6 +760,7 @@ class ProxyPage(QtWidgets.QWidget):
     def set_client(self, client: dict[str, Any], config: AgentConfig) -> None:
         self.client = client
         self.title.setText(str(client.get("name") or client.get("uuid") or "SSH 反代"))
+        self._set_node_telemetry("")
         blockers = [
             QtCore.QSignalBlocker(self.port),
             QtCore.QSignalBlocker(self.username),
@@ -818,6 +826,11 @@ class ProxyPage(QtWidgets.QWidget):
         self.detail_label.setText(
             f"{'在线' if online else '离线'} / 上传 {fmt_bytes(status.get('net_out'))}/s / 下载 {fmt_bytes(status.get('net_in'))}/s"
         )
+        self._set_node_telemetry(node_telemetry_text(status))
+
+    def _set_node_telemetry(self, text: str) -> None:
+        self.node_telemetry_label.setText(text)
+        self.node_telemetry_label.setVisible(bool(text))
 
     def set_proxy_state(self, text: str, current_running: bool, any_running: bool) -> None:
         self._current_proxy_running = current_running
@@ -2273,3 +2286,52 @@ def traffic_text(client: dict[str, Any], status: dict[str, Any]) -> str:
     if limit:
         text += f" / {fmt_bytes(limit)}"
     return text
+
+
+def node_telemetry_text(status: dict[str, Any]) -> str:
+    parts = []
+    uptime = status.get("uptime")
+    # Komari's JSON is int64 seconds; zero also represents missing agent data.
+    if type(uptime) is int and 0 < uptime < 2**63:
+        days, remaining = divmod(uptime, 86400)
+        hours, remaining = divmod(remaining, 3600)
+        minutes, seconds = divmod(remaining, 60)
+        units = [f"{value} {unit}" for value, unit in
+                 ((days, "天"), (hours, "小时"), (minutes, "分"), (seconds, "秒")) if value]
+        parts.append("运行 " + " ".join(units[:2]))
+
+    gpu_info = status.get("gpu_detailed_info")
+    if isinstance(gpu_info, list):
+        readings = []
+        extra_count = 0
+        extra_max = 0.0
+        for index, gpu in enumerate(gpu_info, 1):
+            if not isinstance(gpu, dict):
+                continue
+            temp = gpu.get("temperature")
+            # Agent uses zero for unavailable values. The upper bound also
+            # filters corrupt values, infinities and unreasonably wide text.
+            if type(temp) not in (int, float) or not 0 < temp <= 1000:
+                continue
+            if len(readings) >= 3:
+                extra_count += 1
+                extra_max = max(extra_max, temp)
+                continue
+            name = gpu.get("name")
+            name = "".join(c if c.isprintable() else " " for c in name[:64]) if isinstance(name, str) else ""
+            name = " ".join(name.split())
+            if len(name) > 24:
+                name = name[:24] + "…"
+            label = f"GPU {index} ({name})" if name else f"GPU {index}"
+            readings.append(f"{label} {_temperature_text(temp)}")
+        parts.extend(readings)
+        if extra_count:
+            parts.append(f"另 {extra_count} 张 GPU，最高 {_temperature_text(extra_max)}")
+    text = " · ".join(parts)
+    if text and status.get("online") is False:
+        text = "最近上报：" + text
+    return text
+
+
+def _temperature_text(temp: float) -> str:
+    return f"{temp:.2f}".rstrip("0").rstrip(".") + "°C"

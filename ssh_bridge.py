@@ -67,6 +67,7 @@ class TerminalBridge:
         self.ws = None
         self._protocol = TerminalProtocol()
         self._resume_deadline: float | None = None
+        self._reported_rtt = False
         self.channel = None
         self._ws_lock = threading.RLock()
         self._reconnect_lock = threading.Lock()
@@ -251,11 +252,19 @@ class TerminalBridge:
                         self.log("远端返回了不同的终端会话标识，已停止桥接")
                         break
                     self._remember_request_id(request_id)
+                if kind == "heartbeat_ack" and not self._reported_rtt:
+                    rtt = self._protocol.heartbeat_rtt_ms()
+                    if rtt is not None:
+                        self.log(f"终端心跳往返：{rtt:g} ms")
+                        self._reported_rtt = True
                 if kind == "abort":
+                    self._reported_rtt = False
                     self.log("远端 Agent 暂时断开，等待原连接恢复")
                 if waiting and not self._protocol.waiting:
                     self._resume_deadline = None
                     self.send_resize(self.cols, self.rows)
+                    if self._protocol.modern:
+                        self._send_text(self._heartbeat_payload(), ws=ws)
                     self.log("远端终端已就绪")
             if kind == "legacy_close" and not self._handle_disconnect("远端已关闭会话", ws):
                 break
@@ -334,21 +343,25 @@ class TerminalBridge:
                     self._close_socket(ws, stop_type=self._protocol.stop_type)
                     return False
                 self._protocol.begin_socket(reattached=True)
+                self._reported_rtt = False
                 self.ws = ws
             self.reconnect_attempts += 1
             self.log(f"WebSocket 已重连，等待远端就绪（第 {self.reconnect_attempts} 次尝试）")
             return True
         return False
 
+    def _heartbeat_payload(self) -> str:
+        # Called with the active socket locked so an ID never belongs to its successor.
+        stamp = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        return json.dumps(self._protocol.heartbeat(stamp))
+
     def _heartbeat_loop(self) -> None:
         while not self.stop_event.wait(10):
             with self._ws_lock:
                 ws = self.ws
-            if ws is None:
-                continue  # 重连期间不发心跳，重挂成功后自动恢复。
-            payload = json.dumps(
-                {"type": "heartbeat", "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")}
-            )
+                if ws is None:
+                    continue
+                payload = self._heartbeat_payload()
             if not self._send_text(payload, ws=ws) and not self._handle_disconnect("心跳发送失败", ws):
                 self.stop_event.set()
                 return

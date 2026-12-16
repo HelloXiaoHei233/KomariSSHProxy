@@ -200,11 +200,13 @@ class BridgeReplayTests(unittest.TestCase):
         self.assertEqual(writes, [b"ok\r"])
         frames = [json.loads(c.args[0]) for c in ws.send.call_args_list
                   if c.kwargs.get("opcode") == TEXT]
-        self.assertEqual(frames, [
-            {"type": "resize", "cols": 120, "rows": 36},
-            {"type": "heartbeat"},
-            {"type": "resize", "cols": 132, "rows": 45},
+        self.assertEqual([frame["type"] for frame in frames], [
+            "resize", "heartbeat", "heartbeat", "resize", "heartbeat",
         ])
+        self.assertEqual(frames[0], {"type": "resize", "cols": 120, "rows": 36})
+        self.assertEqual(frames[2], {"type": "heartbeat"})  # Keepalive only while suspended.
+        self.assertEqual(frames[3], {"type": "resize", "cols": 132, "rows": 45})
+        self.assertNotEqual(frames[1]["id"], frames[4]["id"])
 
     def test_ssh_input_waits_for_ready_even_when_abort_races_recv(self):
         bridge, ws, _ = self.make_bridge("ssh")
@@ -315,7 +317,9 @@ class BridgeReplayTests(unittest.TestCase):
         redial.assert_not_called()
         sizes = [json.loads(c.args[0]) for c in second.send.call_args_list
                  if c.kwargs.get("opcode") == TEXT]
-        self.assertEqual(sizes, [{"type": "resize", "cols": 120, "rows": 36}])
+        self.assertEqual(sizes[0], {"type": "resize", "cols": 120, "rows": 36})
+        self.assertEqual(sizes[1]["type"], "heartbeat")
+        self.assertIsInstance(sizes[1]["id"], str)
 
     def test_reconnect_query_suppresses_stale_otp_and_encodes_id(self):
         client = KomariClient(AgentConfig(base_url="https://panel.invalid"))

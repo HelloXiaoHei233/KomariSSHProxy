@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import deque
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime, timezone
 import json
@@ -17,7 +18,9 @@ from uuid import uuid4
 from websocket import ABNF, WebSocketTimeoutException
 
 from config import AgentConfig
-from komari_client import KomariClient, normalize_latest_status
+from komari_client import (
+    KomariClient, KomariError, KomariRecoveryAuthError, KomariUnsupportedError, normalize_latest_status,
+)
 from terminal_protocol import RETENTION_SECONDS, TerminalProtocol
 
 
@@ -40,6 +43,7 @@ CLOSE_REASONS = {
     "requested": "用户主动断开",
     "idle_timeout": "空闲超时",
     "remote_closed": "远端关闭会话",
+    "recoverable_unavailable": "原会话已过期、已结束或已被其他窗口恢复",
     "disconnect_all": "全部断开",
     "shutdown": "程序退出",
 }
@@ -63,6 +67,15 @@ class TerminalError(RuntimeError):
 
 class TerminalNotReady(TerminalError):
     """Readiness check failed before any write was attempted."""
+
+
+class TerminalRecoveryAuthError(TerminalError):
+    """An authenticated administrator is required for recovery management."""
+
+
+class TerminalRecoveryUnsupported(TerminalError):
+    """The authenticated panel does not expose the recovery RPCs."""
+
 
 
 def connection_error(exc: Exception) -> str:
@@ -255,24 +268,29 @@ class TerminalSession:
         self._collaborators: dict[str, dict[str, Any]] = {}
         # 粘性会话：面板在 request_id 存活期内允许重挂同一终端，因此掉线后可以续接。
         self.remote_request_id = ""
+        self.resumed_from_panel = False
         self.reconnect_attempts = 0
         self.reconnecting_since: str | None = None
 
-    def connect(self, two_fa_code: str) -> None:
+    def connect(self, two_fa_code: str, *, request_id: str = "") -> None:
+        self.resumed_from_panel = bool(request_id)
         client = self.manager.client_factory(self.config)
         ws = None
         try:
-            ws = client.connect_terminal(self.server["uuid"], two_fa_code, timeout=20,
-                                         client_id=self._protocol.client_id)
+            options = {"request_id": request_id} if request_id else {}
+            ws = client.connect_terminal(self.server["uuid"], "" if request_id else two_fa_code, timeout=20,
+                                         client_id=self._protocol.client_id, **options)
             ws.settimeout(2)
             with self._lock:
                 if self._stop.is_set():
                     raise TerminalError("连接已被用户取消。")
                 self._ws = ws
-                self._protocol.begin_socket()
+                if request_id:
+                    self._protocol.modern = True  # Explicit resume follows a successful recovery RPC.
+                self._protocol.begin_socket(reattached=bool(request_id))
                 self.status = "connecting"
                 self.last_activity = time.monotonic()
-                self.remote_request_id = ""
+                self.remote_request_id = request_id
                 self.reconnect_attempts = 0
                 self.reconnecting_since = None
             for target, name in ((self._receive_loop, "mcp-terminal-output"),
@@ -285,7 +303,7 @@ class TerminalSession:
             if ws is not None and ws is not self._ws:
                 self._close_socket(ws)
             reason = str(exc) if isinstance(exc, TerminalError) else connection_error(exc)
-            self.close(reason=reason, error=True)
+            self.close(reason=reason, error=True, notify_remote=not bool(request_id))
             raise TerminalError(reason) from None
         finally:
             session = getattr(client, "session", None)
@@ -350,7 +368,9 @@ class TerminalSession:
                         return
                     self._remember_request_id(request_id)
                 if kind in {"terminate", "legacy_close"}:
-                    self.close(reason="remote_closed", notify_remote=False)
+                    unavailable = self.resumed_from_panel and self.connected_at is None
+                    self.close(reason="recoverable_unavailable" if unavailable else "remote_closed",
+                               notify_remote=False)
                     return
                 if kind == "abort" and self.status != "reconnecting":
                     self.status = "reconnecting"
@@ -376,6 +396,9 @@ class TerminalSession:
                                      server_uuid=self.server["uuid"])
                 try:
                     self._send_control({"type": "resize"}, expected_socket=ws)
+                    if self._protocol.modern:
+                        self._send_control({"type": "heartbeat", "timestamp": utc_now().replace("+00:00", "Z")},
+                                           expected_socket=ws)
                 except TerminalError:
                     pass  # The failed transport is handled by the normal disconnect path.
             if changed:
@@ -494,6 +517,7 @@ class TerminalSession:
                 if payload["type"] == "heartbeat":
                     if ws is None or self._stop.is_set():
                         raise TerminalError("没有活动的 WebSocket。")
+                    payload = self._protocol.heartbeat(payload.get("timestamp", ""))
                 else:
                     self._check_connected()
                 if payload["type"] == "resize":
@@ -635,6 +659,8 @@ class TerminalSession:
                 connected_at=self.connected_at, disconnected_at=self.disconnected_at,
                 last_input_at=self.last_input_at, last_output_at=self.last_output_at,
                 last_input_by=self.last_input_by, last_heartbeat_at=self.last_heartbeat_at,
+                heartbeat_rtt_ms=self._protocol.heartbeat_rtt_ms() if self.status == "connected" else None,
+                resumed_from_panel=self.resumed_from_panel,
                 idle_seconds=round(time.monotonic() - self.last_activity, 1),
                 cols=self.cols, rows=self.rows, bytes_sent=self.bytes_sent,
                 bytes_received=self.bytes_received, close_reason=self.close_reason,
@@ -655,6 +681,7 @@ class TerminalManager:
         self.client_factory = client_factory
         self._lock = threading.RLock()
         self._sessions: dict[str, TerminalSession] = {}
+        self._recovery_in_progress: set[tuple[str, str]] = set()
         self._servers: dict[str, dict[str, Any]] = {}
         self._status: dict[str, dict[str, Any]] = {}
         self._numbers: dict[str, int] = {}
@@ -742,8 +769,95 @@ class TerminalManager:
                 self._sessions.pop(key, None)
         return len(closed)
 
+    def _recovery_config(self, server_uuid: str) -> AgentConfig:
+        with self._lock:
+            if self._shutdown.is_set():
+                raise TerminalError("程序正在退出。")
+            if server_uuid not in self._servers:
+                raise TerminalError("请先选择已加载的服务器。")
+            return replace(self.config)
+
+    def _validate_recovery_config(self, server_uuid: str, config: AgentConfig) -> None:
+        current = self._recovery_config(server_uuid)
+        if current.base_url != config.base_url or current.cookie_header() != config.cookie_header():
+            raise TerminalError("面板或登录状态已改变，请关闭并重新打开恢复列表。")
+
+    def _recovery_rpc(self, config: AgentConfig, method: str, value: str):
+        client = self.client_factory(config)
+        try:
+            return getattr(client, method)(value)
+        except KomariRecoveryAuthError:
+            raise TerminalRecoveryAuthError("当前登录无权管理恢复会话；请确认使用面板管理员账号。") from None
+        except KomariUnsupportedError:
+            raise TerminalRecoveryUnsupported("这个面板版本不支持恢复会话管理；本地自动续接不受影响。") from None
+        except KomariError as exc:
+            # Follow the client contract: surface only bounded credential-free diagnostics.
+            raise TerminalError(str(exc)) from None
+        except Exception as exc:
+            raise TerminalError(connection_error(exc)) from None
+        finally:
+            session = getattr(client, "session", None)
+            if session is not None:
+                try:
+                    session.close()
+                except Exception:
+                    pass
+
+    def _has_active_recovery(self, server_uuid: str, request_id: str, config: AgentConfig) -> bool:
+        # Caller holds the manager lock. Avoid taking session locks in the opposite order
+        # of TerminalSession.close() → manager.changed().
+        return any(session.server["uuid"] == server_uuid and session.remote_request_id == request_id
+                   and session.status in ACTIVE_STATES and session.config.base_url == config.base_url
+                   and session.config.cookie_header() == config.cookie_header()
+                   for session in self._sessions.values())
+
+    def list_recoverable(self, server_uuid: str) -> list[dict[str, Any]]:
+        config = self._recovery_config(server_uuid)
+        rows = self._recovery_rpc(config, "list_recoverable_terminal_sessions", server_uuid)
+        with self._lock:
+            self._validate_recovery_config(server_uuid, config)
+            return [row for row in rows
+                    if (server_uuid, row["request_id"]) not in self._recovery_in_progress
+                    and not self._has_active_recovery(server_uuid, row["request_id"], config)]
+
+    @contextmanager
+    def _selected_recovery(self, server_uuid: str, request_id: str):
+        config = self._recovery_config(server_uuid)
+        key = (server_uuid, request_id)
+        with self._lock:
+            if key in self._recovery_in_progress or self._has_active_recovery(server_uuid, request_id, config):
+                raise TerminalError("该会话正在被本程序恢复或使用，请查看打开的终端窗口。")
+            self._recovery_in_progress.add(key)
+        try:
+            rows = self._recovery_rpc(config, "list_recoverable_terminal_sessions", server_uuid)
+            if not any(row["request_id"] == request_id for row in rows):
+                raise TerminalError("该会话已过期、已被恢复或已结束，请刷新列表。")
+            self._validate_recovery_config(server_uuid, config)
+            yield config
+        finally:
+            with self._lock:
+                self._recovery_in_progress.discard(key)
+
+    def resume_recoverable(self, server_uuid: str, request_id: str, *, label: str = "",
+                           actor: str = "gui") -> dict[str, Any]:
+        with self._selected_recovery(server_uuid, request_id) as config:
+            return self._open(server_uuid, label=label, cols=120, rows=36, two_fa_code="",
+                              actor=actor, request_id=request_id, recovery_config=config)
+
+    def terminate_recoverable(self, server_uuid: str, request_id: str, *, actor: str = "gui") -> bool:
+        with self._selected_recovery(server_uuid, request_id) as config:
+            terminated = self._recovery_rpc(config, "terminate_recoverable_terminal_session", request_id)
+        self.log.add("recoverable_session_termination", actor=actor, server_uuid=server_uuid,
+                     terminated=terminated)
+        return terminated
+
     def connect(self, server_uuid: str, *, label: str = "", cols: int = 120, rows: int = 36,
                 two_fa_code: str = "", actor: str = "mcp") -> dict[str, Any]:
+        return self._open(server_uuid, label=label, cols=cols, rows=rows,
+                          two_fa_code=two_fa_code, actor=actor)
+
+    def _open(self, server_uuid: str, *, label: str, cols: int, rows: int, two_fa_code: str,
+              actor: str, request_id: str = "", recovery_config: AgentConfig | None = None) -> dict[str, Any]:
         if not 20 <= cols <= 500 or not 8 <= rows <= 300:
             raise TerminalError("终端尺寸范围：cols 20–500，rows 8–300。")
         with self._lock:
@@ -757,18 +871,22 @@ class TerminalManager:
                 raise TerminalError(f"已达到 {MAX_CONNECTIONS} 个活动窗口上限，请先断开不用的窗口。")
             before = sum(item.server["uuid"] == server_uuid for item in active)
             self._numbers[server_uuid] = self._numbers.get(server_uuid, 0) + 1
-            session = TerminalSession(self, dict(server), replace(self.config), label, actor,
+            if recovery_config is not None:
+                self._validate_recovery_config(server_uuid, recovery_config)
+            session = TerminalSession(self, dict(server), recovery_config or replace(self.config), label, actor,
                                       self._numbers[server_uuid], cols, rows)
+            session.resumed_from_panel = bool(request_id)
             self._sessions[session.connection_id] = session
         self.changed(session)
         self.log.add("terminal_connecting", actor=actor, connection_id=session.connection_id,
                      server_uuid=server_uuid, existing_windows=before)
-        session.connect(two_fa_code)
+        session.connect(two_fa_code, request_id=request_id)
         current = sum(item.server["uuid"] == server_uuid and item.status in ACTIVE_STATES
                       for item in self.sessions())
         return dict(connection=session.snapshot(), already_open_windows=before,
                     open_window_count=current,
-                    message=f"已新建独立终端窗口，该服务器当前已打开 {current} 个窗口（连接前 {before} 个）。已有窗口继续运行。")
+                    message=("已请求恢复原终端；请等待远端就绪，不会改为新建会话。" if request_id else
+                             f"已新建独立终端窗口，该服务器当前已打开 {current} 个窗口（连接前 {before} 个）。已有窗口继续运行。"))
 
     def disconnect(self, connection_id: str, *, actor: str = "mcp") -> dict[str, Any]:
         session = self.get(connection_id)

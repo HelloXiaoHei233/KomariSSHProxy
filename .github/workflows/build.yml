@@ -56,6 +56,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Source compilation failed' }
 
       - name: Test terminal protocol compatibility
+        env:
+          QT_QPA_PLATFORM: offscreen
         run: |
           python -m unittest discover -s tests -v
           if ($LASTEXITCODE -ne 0) { throw 'Terminal protocol tests failed' }
