@@ -256,6 +256,17 @@ class KomariClient:
             raise KomariRecoveryOutcomeUnknown("终止结果不明：面板回执与所选会话不匹配；请刷新列表核对。")
         return True
 
+    def get_terminal_node_online(self, uuid: str) -> bool | None:
+        """Check only the selected node before reviving a detached Agent's session."""
+        if not _valid_recovery_key(uuid):
+            raise KomariError("请选择有效的节点")
+        result = self._recovery_rpc("common:getNodesLatestStatus", {"uuid": uuid}, "查询节点在线状态")
+        row = result.get(uuid) if isinstance(result, dict) else None
+        if not isinstance(row, dict) or row.get("client", uuid) != uuid:
+            return None
+        online = row.get("online")
+        return online if isinstance(online, bool) else None
+
     def get_nodes(self) -> dict[str, Any]:
         result = self.rpc_call("common:getNodes")
         return result if isinstance(result, dict) else {}

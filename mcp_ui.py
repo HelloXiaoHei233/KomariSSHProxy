@@ -17,7 +17,8 @@ from PyQt6 import QtCore, QtGui, QtWidgets
 from config import AgentConfig, generate_mcp_password
 from mcp_server import McpRuntime, agent_instructions, validate_password, validate_public_url
 from terminal_sessions import (ACTIVE_STATES, CLOSE_REASONS, KEYS, STATUS_LABELS, TerminalError, TerminalManager,
-                               TerminalRecoveryAuthError, TerminalRecoveryNodeOffline, TerminalRecoveryOutcomeUnknown,
+                               TerminalRecoveryAuthError, TerminalRecoveryNodeOffline,
+                               TerminalRecoveryNodeStatusUnknown, TerminalRecoveryOutcomeUnknown,
                                TerminalRecoveryUnsupported)
 from ui_controls import AppCheckBox, AppComboBox, AppLineEdit, AppPlainTextEdit, AppSpinBox, FramelessWindow, TitleBar
 
@@ -464,6 +465,8 @@ class RecoverableSessionsDialog(QtWidgets.QDialog):
                 return "unknown", None
             except TerminalRecoveryNodeOffline:
                 return "offline", None
+            except TerminalRecoveryNodeStatusUnknown:
+                return "status_unknown", None
             except TerminalRecoveryUnsupported:
                 return "unsupported", None
             except TerminalRecoveryAuthError:
@@ -491,11 +494,12 @@ class RecoverableSessionsDialog(QtWidgets.QDialog):
                     "changed": "MCP 服务状态已改变。请重新打开恢复列表。",
                     "unknown": "终止请求结果不明。先刷新列表核对，不要直接重试。",
                     "offline": "节点当前离线。请到终端页点「刷新服务器」，等节点上线后再恢复。",
+                    "status_unknown": "无法确认节点已上线。请到终端页点「刷新服务器」，确认在线后再试。",
                     "error": "面板操作失败。请刷新列表，确认会话是否仍然存在。",
                 }[outcome]
                 if modifying:
                     self.page.notice.setText(f"{self._server_name}：{message}")
-                if current and outcome == "offline":
+                if current and outcome in {"offline", "status_unknown"}:
                     # The detached row is still valid. Re-querying it cannot refresh node status.
                     self._set_action_status(message)
                 elif current:
@@ -879,14 +883,38 @@ class McpPage(QtWidgets.QWidget):
             self.run_task(lambda: self.runtime.start_assist(connection_id, config), lambda _: self._release_busy("协助模式已启用。"))
 
     def connect_terminal(self) -> None:
+        if self._closed or self._busy or not self.runtime.http.running:
+            return
         server_uuid = self.servers.currentData()
         if not server_uuid:
             self.show_error("请先加载并选择服务器。")
             return
+        manager = self.runtime.manager
+        binding = recovery_binding(self.config)
+        epoch = manager.recovery_generation()
         code, label = self.two_fa.text(), self.label.text()
         self.two_fa.clear()
-        self.run_task(lambda: self.runtime.manager.connect(server_uuid, label=label, two_fa_code=code, actor="gui"),
-                      lambda result: self.notice.setText(result["message"]))
+
+        def current_manager() -> bool:
+            return (not self._closed and self.runtime.manager is manager
+                    and recovery_binding(manager.config) == binding and manager.recovery_generation() == epoch)
+
+        def work() -> str | None:
+            if not current_manager():
+                return None
+            try:
+                result = manager.connect(server_uuid, label=label, two_fa_code=code, actor="gui",
+                                         expected_epoch=epoch)
+            except (TerminalError, OSError):
+                return "未能打开终端。请查看连接详情，并检查节点状态、面板登录和 2FA。"
+            return result["message"]
+
+        def done(message: str | None) -> None:
+            if (message is not None and current_manager() and recovery_binding(self.config) == binding
+                    and self.runtime.http.running and self.servers.currentData() == server_uuid):
+                self.notice.setText(message)
+
+        self.run_task(work, done)
 
     def show_recoverable_sessions(self) -> None:
         server_uuid = self.servers.currentData()

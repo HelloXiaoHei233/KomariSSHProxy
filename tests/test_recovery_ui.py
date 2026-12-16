@@ -11,7 +11,8 @@ from PyQt6 import QtCore, QtWidgets
 from config import AgentConfig
 from mcp_ui import McpPage, RecoverableSessionsDialog, terminal_tile_rects
 from terminal_sessions import (TerminalRecoveryAuthError, TerminalRecoveryNodeOffline,
-                               TerminalRecoveryOutcomeUnknown, TerminalRecoveryUnsupported)
+                               TerminalRecoveryNodeStatusUnknown, TerminalRecoveryOutcomeUnknown,
+                               TerminalRecoveryUnsupported)
 
 
 ID = "abcdef01should-never-be-rendered"
@@ -25,11 +26,13 @@ class FakePage(QtWidgets.QWidget):
     def __init__(self):
         super().__init__()
         self._closed = False
+        self._busy = False
         self.config = AgentConfig(base_url="https://panel.example", session_token="local-test-session")
         self.servers = QtWidgets.QComboBox(self)
         self.servers.addItem("甲", "node-1")
         self.servers.addItem("乙", "node-2")
         self.label = QtWidgets.QLineEdit("保留这个备注", self)
+        self.two_fa = QtWidgets.QLineEdit(self)
         self.notice = QtWidgets.QLabel(self)
         self.auto_open = QtWidgets.QCheckBox(self)
         self._recovery_watches = {}
@@ -42,6 +45,7 @@ class FakePage(QtWidgets.QWidget):
             http=SimpleNamespace(running=True),
             manager=SimpleNamespace(config=self.config,
                                     recovery_generation=Mock(return_value=4),
+                                    connect=Mock(return_value={"message": "连接请求已提交"}),
                                     list_recoverable=Mock(return_value=[]),
                                     resume_recoverable=Mock(),
                                     terminate_recoverable=Mock(return_value=True),
@@ -189,6 +193,21 @@ class RecoveryDialogTests(unittest.TestCase):
         self.assertNotIn("刷新列表", self.dialog.status.text())
         self.assertNotIn(ID, self.dialog.status.text())
 
+    def test_unknown_node_status_preserves_selection_and_does_not_retry(self):
+        self.populate()
+        self.manager.resume_recoverable.side_effect = TerminalRecoveryNodeStatusUnknown(ID)
+        self.dialog.resume_btn.click()
+        self.page.finish_task()
+        self.manager.resume_recoverable.assert_called_once()
+        self.manager.list_recoverable.assert_called_once()
+        self.manager.connect.assert_not_called()
+        self.page.open_window.assert_not_called()
+        self.assertFalse(self.page.pending)
+        self.assertEqual(self.dialog._selection(), ID)
+        self.assertIn("无法确认节点已上线", self.dialog.status.text())
+        self.assertIn("刷新服务器", self.page.notice.text())
+        self.assertNotIn(ID, self.dialog.status.text())
+
     def test_switch_during_confirmation_aborts_action(self):
         self.populate()
         def confirm(*_):
@@ -256,6 +275,47 @@ class RecoveryDialogTests(unittest.TestCase):
         self.page.on_session_changed(self.page.state.copy())
         self.assertFalse(self.page.notice.text())
         self.assertFalse(self.page._recovery_watches)
+
+
+class NewConnectionScopeTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+
+    def setUp(self):
+        self.page = FakePage()
+        self.page.two_fa.setText("test-code")
+        self.manager = self.page.runtime.manager
+        self.addCleanup(self.page.deleteLater)
+
+    def test_queued_fresh_connect_does_not_send_code_to_another_account(self):
+        McpPage.connect_terminal(self.page)
+        self.assertFalse(self.page.two_fa.text())
+        self.assertEqual(len(self.page.pending), 1)
+        config = AgentConfig(base_url=self.page.config.base_url, session_token="another-account")
+        self.page.config = self.manager.config = config
+        self.manager.recovery_generation.return_value += 1
+        self.page.finish_task()
+        self.manager.connect.assert_not_called()
+        self.assertFalse(self.page.notice.text())
+
+    def test_fresh_connect_passes_captured_epoch_and_suppresses_stale_success(self):
+        def finish_after_restart(*args, **kwargs):
+            self.manager.recovery_generation.return_value += 2
+            return {"message": "旧连接不应显示成功"}
+        self.manager.connect.side_effect = finish_after_restart
+        McpPage.connect_terminal(self.page)
+        self.page.finish_task()
+        self.manager.connect.assert_called_once_with(
+            "node-1", label="保留这个备注", two_fa_code="test-code", actor="gui", expected_epoch=4,
+        )
+        self.assertFalse(self.page.notice.text())
+
+    def test_stopped_service_does_not_schedule_or_consume_code(self):
+        self.page.runtime.http.running = False
+        McpPage.connect_terminal(self.page)
+        self.assertFalse(self.page.pending)
+        self.assertEqual(self.page.two_fa.text(), "test-code")
 
 
 class WindowLayoutTests(unittest.TestCase):

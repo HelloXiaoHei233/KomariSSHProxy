@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass, replace
+from hashlib import sha256
 import threading
 from datetime import datetime
 import os
@@ -11,6 +12,7 @@ import tempfile
 from typing import Any, Callable
 
 from PyQt6 import QtCore, QtGui, QtWidgets
+from requests import RequestException
 
 from config import APP_DISPLAY_NAME, AgentConfig, CONFIG_PATH
 from komari_client import KomariClient, KomariError, normalize_latest_status
@@ -81,9 +83,9 @@ class AppSignals(QtCore.QObject):
     oauth_failed = QtCore.pyqtSignal(str, int)
     oauth_link_ready = QtCore.pyqtSignal(object, int)
     oauth_link_failed = QtCore.pyqtSignal(str, int)
-    clients_loaded = QtCore.pyqtSignal(object, object)
-    clients_failed = QtCore.pyqtSignal(str)
-    status_loaded = QtCore.pyqtSignal(object)
+    clients_loaded = QtCore.pyqtSignal(object, object, object)
+    clients_failed = QtCore.pyqtSignal(object, str)
+    status_loaded = QtCore.pyqtSignal(object, object)
     ssh_log = QtCore.pyqtSignal(str, str)
     ssh_state = QtCore.pyqtSignal(str, str, bool)
 
@@ -95,6 +97,17 @@ class ProxyRuntime:
     config: AgentConfig
     running: bool = False
     state_text: str = "启动中"
+
+
+@dataclass(frozen=True)
+class PanelRefresh:
+    sequence: int
+    identity: bytes
+
+    @staticmethod
+    def binding(config: AgentConfig) -> bytes:
+        # Don't carry credentials in queued Qt notifications.
+        return sha256(f"{config.base_url}\0{config.cookie_header()}".encode("utf-8")).digest()
 
 
 class ProxyLogStore:
@@ -1041,6 +1054,10 @@ class MainWindow(FramelessWindow):
         self._closed = False
         self._login_busy = False
         self._authenticated = False
+        self._panel_refresh_sequence = 0
+        self._panel_refresh_floor = 0
+        self._clients_refresh_sequence = 0
+        self._status_applied_sequence = 0
         self._checking_history = False
         self._oauth_submission_generation: int | None = None
         self._oauth_request_id = 0
@@ -1156,7 +1173,7 @@ class MainWindow(FramelessWindow):
         self.signals.oauth_link_ready.connect(self.on_oauth_link_ready)
         self.signals.oauth_link_failed.connect(self.on_oauth_link_failed)
         self.signals.clients_loaded.connect(self.on_clients_loaded)
-        self.signals.clients_failed.connect(self.server_page.show_error)
+        self.signals.clients_failed.connect(self.on_clients_failed)
         self.signals.status_loaded.connect(self.on_status_loaded)
         self.signals.ssh_log.connect(self.on_ssh_log)
         self.signals.ssh_state.connect(self.on_ssh_state)
@@ -1326,6 +1343,7 @@ class MainWindow(FramelessWindow):
         self._oauth_starting = None
         self._oauth_submission_generation = None
         self._login_busy = True
+        self._panel_refresh_floor = self._panel_refresh_sequence + 1
         self.oauth_callback.set_busy(True)
         self.credentials_page.set_busy(True, "正在登录...")
         self.server_page.set_loading("正在登录并获取服务器列表...")
@@ -1378,7 +1396,9 @@ class MainWindow(FramelessWindow):
         self.credentials_page.clear_login_secrets()
         self._sync_oauth_callback()
         self.stack.setCurrentWidget(self.server_page)
-        self.on_clients_loaded(payload["clients"], payload["status"])
+        refresh = self._new_panel_refresh(config)
+        self._panel_refresh_floor = self._clients_refresh_sequence = refresh.sequence
+        self.on_clients_loaded(refresh, payload["clients"], payload["status"])
 
     def on_login_failed(self, message: str) -> None:
         if self._closed:
@@ -1392,24 +1412,60 @@ class MainWindow(FramelessWindow):
         self._sync_oauth_callback()
 
     def refresh_clients(self) -> None:
-        self.server_page.set_loading("正在刷新服务器列表...")
+        self._refresh_panel(include_clients=True)
+
+    def _new_panel_refresh(self, config: AgentConfig) -> PanelRefresh:
+        self._panel_refresh_sequence += 1
+        return PanelRefresh(self._panel_refresh_sequence, PanelRefresh.binding(config))
+
+    def _panel_refresh_is_current(self, refresh: PanelRefresh) -> bool:
+        return (not self._closed and not self._login_busy and self._authenticated
+                and refresh.sequence >= self._panel_refresh_floor
+                and refresh.identity == PanelRefresh.binding(self.config))
+
+    def _refresh_panel(self, *, include_clients: bool) -> None:
+        if self._closed or self._login_busy or not self._authenticated:
+            return
+        config = replace(self.config)
+        refresh = self._new_panel_refresh(config)
+        if include_clients:
+            self._clients_refresh_sequence = refresh.sequence
+            self.server_page.set_loading("正在刷新服务器列表...")
 
         def task() -> None:
             try:
-                client = KomariClient(self.config)
-                clients = client.get_clients()
-                try:
-                    status = normalize_latest_status(client.get_latest_status())
-                except Exception:
-                    status = {}
-                self.signals.clients_loaded.emit(clients, status)
+                client = KomariClient(config)
+                with client.session:
+                    clients = client.get_clients() if include_clients else None
+                    try:
+                        status = normalize_latest_status(client.get_latest_status())
+                    except (KomariError, RequestException):
+                        status = None
+                if self._closed:
+                    return
+                if include_clients:
+                    self.signals.clients_loaded.emit(refresh, clients, status)
+                elif status is not None:
+                    self.signals.status_loaded.emit(refresh, status)
             except Exception as exc:
-                self.signals.clients_failed.emit(f"刷新失败: {exc}")
+                if include_clients and not self._closed:
+                    self.signals.clients_failed.emit(refresh, f"刷新失败: {login_error_message(exc)}")
 
         threading.Thread(target=task, daemon=True).start()
 
-    def on_clients_loaded(self, clients: list[dict[str, Any]], status: dict[str, dict[str, Any]]) -> None:
-        self.status_by_uuid = status
+    def on_clients_failed(self, refresh: PanelRefresh, message: str) -> None:
+        if self._panel_refresh_is_current(refresh) and refresh.sequence == self._clients_refresh_sequence:
+            self.server_page.show_error(message)
+
+    def on_clients_loaded(self, refresh: PanelRefresh, clients: list[dict[str, Any]],
+                          status: dict[str, dict[str, Any]] | None) -> None:
+        if not self._panel_refresh_is_current(refresh) or refresh.sequence != self._clients_refresh_sequence:
+            return
+        # A newer poll may have finished while the list request was in flight.
+        if status is not None and refresh.sequence > self._status_applied_sequence:
+            self.status_by_uuid = status
+            self._status_applied_sequence = refresh.sequence
+        status = self.status_by_uuid
         self.mcp_runtime.manager.update_catalog(self.config, clients, status)
         self.server_page.active_proxies = self.active_proxy_summaries()
         self.server_page.set_clients(clients, status)
@@ -1458,17 +1514,12 @@ class MainWindow(FramelessWindow):
         self.refresh_clients()
 
     def refresh_status(self) -> None:
-        def task() -> None:
-            try:
-                client = KomariClient(self.config)
-                status = normalize_latest_status(client.get_latest_status())
-                self.signals.status_loaded.emit(status)
-            except Exception:
-                pass
+        self._refresh_panel(include_clients=False)
 
-        threading.Thread(target=task, daemon=True).start()
-
-    def on_status_loaded(self, status: dict[str, dict[str, Any]]) -> None:
+    def on_status_loaded(self, refresh: PanelRefresh, status: dict[str, dict[str, Any]]) -> None:
+        if not self._panel_refresh_is_current(refresh) or refresh.sequence <= self._status_applied_sequence:
+            return
+        self._status_applied_sequence = refresh.sequence
         self.status_by_uuid = status
         self.mcp_runtime.manager.update_catalog(self.config, self.server_page.clients, status)
         if self.stack.currentWidget() is self.proxy_page:

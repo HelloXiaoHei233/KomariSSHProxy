@@ -65,6 +65,21 @@ class RecoveryClientTests(unittest.TestCase):
         self.assertEqual(self.client.list_recoverable_terminal_sessions(NODE), [])
         self.assert_rpc(LIST, {"uuid": NODE})
 
+    def test_detached_agent_online_probe_only_accepts_selected_boolean_status(self):
+        cases = [
+            ({NODE: {"client": NODE, "online": True}}, True),
+            ({NODE: {"online": False}}, False),
+            ({NODE: {"client": "other", "online": True}}, None),
+            ({"other": {"online": True}}, None),
+            ({NODE: {"online": "true"}}, None),
+            ({}, None),
+        ]
+        for result, expected in cases:
+            with self.subTest(result=result):
+                self.respond({**ENVELOPE, "result": result})
+                self.assertIs(self.client.get_terminal_node_online(NODE), expected)
+                self.assert_rpc("common:getNodesLatestStatus", {"uuid": NODE})
+
     def test_invalid_or_multiple_inputs_never_reach_panel(self):
         for value in ("", " ", " padded ", "one,two", "a\nb", None, 1, [RID], {"request_id": RID}):
             with self.subTest(value=value):
