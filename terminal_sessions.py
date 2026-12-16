@@ -19,9 +19,11 @@ from websocket import ABNF, WebSocketTimeoutException
 
 from config import AgentConfig
 from komari_client import (
-    KomariClient, KomariError, KomariRecoveryAuthError, KomariUnsupportedError, normalize_latest_status,
+    KomariClient, KomariError, KomariRecoveryAuthError, KomariRecoveryOutcomeUnknown,
+    KomariUnsupportedError, normalize_latest_status,
 )
-from terminal_protocol import RETENTION_SECONDS, TerminalProtocol
+from terminal_ownership import TERMINAL_OWNERSHIP, TerminalKey, terminal_key
+from terminal_protocol import HEARTBEAT_INTERVAL, RETENTION_SECONDS, TerminalProtocol, reconnect_failure
 
 
 MAX_OUTPUT_BYTES = 4 * 1024 * 1024
@@ -29,6 +31,7 @@ MAX_READ_BYTES = 256 * 1024
 MAX_INPUT_BYTES = 64 * 1024
 MAX_CONNECTIONS = 32
 MAX_HISTORY = 32
+RECOVERY_STATUS_FRESH_SECONDS = 30
 ACTIVE_STATES = {"connecting", "connected", "reconnecting"}
 RECONNECTING_MESSAGE = "连接断开，正在自动重连..."
 STATUS_LABELS = {
@@ -76,6 +79,20 @@ class TerminalRecoveryAuthError(TerminalError):
 class TerminalRecoveryUnsupported(TerminalError):
     """The authenticated panel does not expose the recovery RPCs."""
 
+
+class TerminalRecoveryNodeOffline(TerminalError):
+    """The available node status does not support a safe resume yet."""
+
+
+class TerminalRecoveryOutcomeUnknown(TerminalError):
+    """A termination request was attempted but could not be verified."""
+
+
+class _RecoveryReservation:
+    pass
+
+
+_ANY_INPUT_GENERATION = object()
 
 
 def connection_error(exc: Exception) -> str:
@@ -263,6 +280,11 @@ class TerminalSession:
         self._stop = threading.Event()
         self._ws: Any = None
         self._protocol = TerminalProtocol()
+        self._input_generation = object()
+        self._owned_key: TerminalKey | None = None
+        self._dialers = 0
+        self._close_complete = False
+        self._resize_requested = True
         self._resume_deadline: float | None = None
         self._threads: list[threading.Thread] = []
         self._collaborators: dict[str, dict[str, Any]] = {}
@@ -272,12 +294,21 @@ class TerminalSession:
         self.reconnect_attempts = 0
         self.reconnecting_since: str | None = None
 
-    def connect(self, two_fa_code: str, *, request_id: str = "") -> None:
-        self.resumed_from_panel = bool(request_id)
-        client = self.manager.client_factory(self.config)
-        ws = None
+    def connect(self, two_fa_code: str, *, request_id: str = "",
+                preflight: Callable[[], None] | None = None) -> None:
+        with self._lock:
+            if self._stop.is_set():
+                raise TerminalError("连接已被用户取消。")
+            self._dialers += 1
+        client = ws = None
         try:
+            client = self.manager.client_factory(self.config)
             options = {"request_id": request_id} if request_id else {}
+            if preflight is not None:
+                preflight()
+            with self._lock:
+                if self._stop.is_set():
+                    raise TerminalError("连接已被用户取消。")
             ws = client.connect_terminal(self.server["uuid"], "" if request_id else two_fa_code, timeout=20,
                                          client_id=self._protocol.client_id, **options)
             ws.settimeout(2)
@@ -308,9 +339,20 @@ class TerminalSession:
         finally:
             session = getattr(client, "session", None)
             if session is not None:
-                session.close()
+                try:
+                    session.close()
+                except Exception:
+                    pass  # A cleanup error must not override the terminal result.
             # The temporary 2FA argument is never retained in the session's metadata.
-            self.config = replace(self.config, terminal_2fa_code="")
+            with self._lock:
+                self.config = replace(self.config, terminal_2fa_code="")
+                self._dialers -= 1
+                self._release_ownership_if_idle()
+
+    def _release_ownership_if_idle(self) -> None:
+        if self._close_complete and not self._dialers and self._owned_key is not None:
+            TERMINAL_OWNERSHIP.release(self._owned_key, self)
+            self._owned_key = None
 
     @staticmethod
     def _close_socket(ws: Any) -> None:
@@ -334,9 +376,11 @@ class TerminalSession:
                 ws = self._ws
                 expired = ws is not None and (self._protocol.expired() or
                     (self._resume_deadline is not None and time.monotonic() >= self._resume_deadline))
-                if expired:
-                    self.close(reason="等待面板终端就绪超时", error=True, notify_remote=False)
+            if expired:
+                if self.close(reason="等待面板终端就绪超时", error=True, notify_remote=False,
+                              expected_socket=ws):
                     return
+                continue
             if ws is None:
                 if self._stop.wait(0.2):
                     return
@@ -355,66 +399,89 @@ class TerminalSession:
                 continue
             raw = data.encode("utf-8") if isinstance(data, str) else bytes(data)
             changed = False
-            ready = False
+            closed = ""
+            conflict = False
             with self._lock:
-                # A delayed control frame from an old socket cannot change its successor.
                 if ws is not self._ws or self._stop.is_set():
                     continue
+                ready_deadline = self._protocol.readiness_deadline
+                deadlines = [x for x in (ready_deadline, self._resume_deadline) if x is not None]
+                readiness_expired = bool(deadlines and time.monotonic() >= min(deadlines))
                 was_waiting = self._protocol.waiting
-                kind, request_id = self._protocol.consume(opcode, raw)
+                kind, request_id = ("ignore", "") if readiness_expired else self._protocol.consume(opcode, raw)
                 if request_id:
-                    if self.remote_request_id and request_id != self.remote_request_id:
-                        self.close(reason="面板返回了不同的终端会话标识", error=True, notify_remote=False)
-                        return
-                    self._remember_request_id(request_id)
+                    conflict = not self._remember_request_id(request_id)
                 if kind in {"terminate", "legacy_close"}:
                     unavailable = self.resumed_from_panel and self.connected_at is None
-                    self.close(reason="recoverable_unavailable" if unavailable else "remote_closed",
-                               notify_remote=False)
-                    return
+                    closed = "recoverable_unavailable" if unavailable else "remote_closed"
                 if kind == "abort" and self.status != "reconnecting":
                     self.status = "reconnecting"
+                    self._input_generation = object()
                     self.reconnecting_since = utc_now()
                     changed = True
-                if was_waiting and not self._protocol.waiting:
-                    previously_connected = self.connected_at is not None
-                    self.status = "connected"
-                    self.connected_at = self.connected_at or utc_now()
-                    self.reconnecting_since = None
-                    self._resume_deadline = None
-                    self.close_reason = ""
-                    self.last_activity = time.monotonic()
-                    ready = changed = True
+                ready = was_waiting and not self._protocol.waiting
+                modern = self._protocol.modern
                 if kind == "data":
                     self.bytes_received += len(raw)
                     self.last_output_at = utc_now()
                     self.last_activity = time.monotonic()
                     self.output.append(raw)
+            if readiness_expired:
+                if self.close(reason="等待面板终端就绪超时", error=True, notify_remote=False,
+                              expected_socket=ws):
+                    return
+                continue
+            if conflict or closed:
+                if self.close(reason=closed or "该终端会话与当前连接不匹配",
+                              error=conflict, notify_remote=False, expected_socket=ws):
+                    return
+                continue
             if ready:
+                try:
+                    if not self._send_control({"type": "resize"}, expected_socket=ws, initial_ready=True):
+                        continue
+                    if modern and not self._send_control(
+                        {"type": "heartbeat", "timestamp": utc_now().replace("+00:00", "Z")}, expected_socket=ws,
+                    ):
+                        continue
+                except TerminalError:
+                    continue  # Failed writes use the normal disconnect path.
+                with self._lock:
+                    if ws is not self._ws or self._stop.is_set():
+                        continue
+                    if deadlines and time.monotonic() >= min(deadlines):
+                        self._resume_deadline = min(deadlines)
+                        continue
+                    previously_connected = self.connected_at is not None
+                    self.status = "connected"
+                    self._input_generation = object()
+                    self.connected_at = self.connected_at or utc_now()
+                    self.reconnecting_since = None
+                    self._resume_deadline = None
+                    self.close_reason = ""
+                    self.last_activity = time.monotonic()
                 self.manager.log.add("terminal_reconnected" if previously_connected else "terminal_connected",
                                      actor=self.created_by, connection_id=self.connection_id,
                                      server_uuid=self.server["uuid"])
-                try:
-                    self._send_control({"type": "resize"}, expected_socket=ws)
-                    if self._protocol.modern:
-                        self._send_control({"type": "heartbeat", "timestamp": utc_now().replace("+00:00", "Z")},
-                                           expected_socket=ws)
-                except TerminalError:
-                    pass  # The failed transport is handled by the normal disconnect path.
+                changed = True
             if changed:
                 self.manager.changed(self)
 
-    def _remember_request_id(self, request_id: str) -> None:
-        request_id = request_id.strip()
-        if not request_id:
-            return
+    def _remember_request_id(self, request_id: str) -> bool:
         with self._lock:
-            if self.remote_request_id == request_id:
-                return
+            if self.remote_request_id and request_id != self.remote_request_id:
+                return False
+            if self._owned_key is not None:
+                return True
+            key = terminal_key(self.config.base_url, self.server["uuid"], request_id)
+            if not TERMINAL_OWNERSHIP.claim(key, self):
+                return False
+            self._owned_key = key
             self.remote_request_id = request_id
         self.manager.log.add("terminal_attached", connection_id=self.connection_id,
                              sticky=bool(getattr(self.config, "mcp_sticky_minutes", 0)),
                              message="已取得面板会话标识，粘性重连已就绪。")
+        return True
 
     def _handle_disconnect(self, reason: str, ws: Any) -> bool:
         """远端掉线后的统一出口：可粘性重连返回 True，否则终止会话并返回 False。"""
@@ -425,17 +492,19 @@ class TerminalSession:
             if ws is not self._ws:
                 return True  # Another reader/writer already handled this socket.
             request_id = self.remote_request_id
-            if not minutes or not request_id:
-                self.close(reason=reason, error=True, notify_remote=False)
-                return False
-            self.status = "reconnecting"
-            self.reconnecting_since = self.reconnecting_since or utc_now()
-            self.close_reason = reason
-            window = min(minutes * 60, RETENTION_SECONDS) if self._protocol.modern else minutes * 60
-            if self._resume_deadline is None:
-                self._resume_deadline = time.monotonic() + window
-            deadline = self._resume_deadline
-            stale, self._ws = self._ws, None
+            can_reconnect = bool(minutes and request_id)
+            if can_reconnect:
+                self.status = "reconnecting"
+                self._input_generation = object()
+                self.reconnecting_since = self.reconnecting_since or utc_now()
+                self.close_reason = reason
+                window = min(minutes * 60, RETENTION_SECONDS) if self._protocol.modern else minutes * 60
+                if self._resume_deadline is None:
+                    self._resume_deadline = time.monotonic() + window
+                deadline = self._resume_deadline
+                stale, self._ws = self._ws, None
+        if not can_reconnect:
+            return not self.close(reason=reason, error=True, notify_remote=False, expected_socket=ws)
         self._close_socket(stale)
         self.manager.log.add("terminal_reconnecting", connection_id=self.connection_id,
                              reason=reason, window_minutes=minutes,
@@ -444,12 +513,24 @@ class TerminalSession:
         thread = threading.Thread(target=self._reconnect, args=(request_id, deadline),
                                   name="mcp-terminal-reconnect", daemon=True)
         with self._lock:
+            if self._stop.is_set():
+                return False
+            self._threads = [worker for worker in self._threads if worker.is_alive()]
             self._threads.append(thread)
+            self._dialers += 1
             thread.start()
         return True
 
     def _reconnect(self, request_id: str, deadline: float) -> bool:
-        """在粘性窗口内退避重连并重挂原终端；只有一个线程负责重挂。"""
+        try:
+            return self._reconnect_loop(request_id, deadline)
+        finally:
+            with self._lock:
+                self._dialers -= 1
+                self._release_ownership_if_idle()
+
+    def _reconnect_loop(self, request_id: str, deadline: float) -> bool:
+        """在同一个粘性窗口内退避重连并重挂原终端。"""
         delay = 1.0
         while not self._stop.is_set():
             if time.monotonic() >= deadline:
@@ -472,10 +553,9 @@ class TerminalSession:
                     self._close_socket(ws)
                 with self._lock:
                     self.reconnect_attempts += 1
-                status = getattr(exc, "status_code", None)
-                if isinstance(status, int) and status in {400, 401, 403, 404, 409}:
-                    # 面板已回收该会话（例如远端 shell 已退出），重连没有意义。
-                    self.close(reason="远端会话已结束，无法重连", error=True)
+                failure = reconnect_failure(exc)
+                if failure is not None:
+                    self.close(reason=failure, error=True, notify_remote=False)
                     return False
                 continue
             finally:
@@ -486,21 +566,19 @@ class TerminalSession:
                     except Exception:
                         pass  # Cleanup must not strand the terminal in reconnecting.
             with self._lock:
-                if self._stop.is_set():
-                    self._close_socket(ws)
-                    return False
-                if time.monotonic() >= deadline:
-                    self._close_socket(ws)
-                    continue
-                self._ws = ws
-                self._protocol.begin_socket(reattached=True)
-                self.reconnect_attempts += 1
-            # The reader marks it connected only once this protocol permits input.
-            return True
+                stopped = self._stop.is_set()
+                if not stopped and time.monotonic() < deadline:
+                    self._ws = ws
+                    self._protocol.begin_socket(reattached=True)
+                    self.reconnect_attempts += 1
+                    return True  # The reader waits for readiness before allowing input.
+            self._close_socket(ws)
+            if stopped:
+                return False
         return False
 
     def _heartbeat_loop(self) -> None:
-        while not self._stop.wait(10):
+        while not self._stop.wait(HEARTBEAT_INTERVAL):
             try:
                 self._send_control({"type": "heartbeat", "timestamp": utc_now().replace("+00:00", "Z")})
                 with self._lock:
@@ -508,7 +586,8 @@ class TerminalSession:
             except TerminalError:
                 continue
 
-    def _send_control(self, payload: dict[str, Any], *, expected_socket: Any = None) -> bool:
+    def _send_control(self, payload: dict[str, Any], *, expected_socket: Any = None,
+                      initial_ready: bool = False) -> bool:
         with self._send_lock:
             with self._lock:
                 ws = self._ws
@@ -518,19 +597,22 @@ class TerminalSession:
                     if ws is None or self._stop.is_set():
                         raise TerminalError("没有活动的 WebSocket。")
                     payload = self._protocol.heartbeat(payload.get("timestamp", ""))
+                elif initial_ready:
+                    if self._protocol.waiting or self._stop.is_set():
+                        return False
                 else:
                     self._check_connected()
                 if payload["type"] == "resize":
+                    if initial_ready and not self._resize_requested:
+                        return True
                     payload = dict(type="resize", cols=self.cols, rows=self.rows)
-                try:
-                    ws.send(json.dumps(payload), opcode=ABNF.OPCODE_TEXT)
-                except Exception as exc:
-                    problem = connection_error(exc)
-                else:
-                    return True
-            if self._handle_disconnect(problem, ws):
-                raise TerminalError(RECONNECTING_MESSAGE + " 请等待原连接恢复。") from None
-            raise TerminalError("终端控制帧发送失败，连接已断开。") from None
+            try:
+                ws.send(json.dumps(payload), opcode=ABNF.OPCODE_TEXT)
+            except Exception as exc:
+                if self._handle_disconnect(connection_error(exc), ws):
+                    raise TerminalError(RECONNECTING_MESSAGE + " 请等待原连接恢复。") from None
+                raise TerminalError("终端控制帧发送失败，连接已断开。") from None
+            return True
 
     def _check_connected(self) -> None:
         with self._lock:
@@ -541,11 +623,18 @@ class TerminalSession:
             if self._stop.is_set() or self.status != "connected":
                 raise TerminalError(f"终端未连接（{self.status}）；请新建连接后重试。")
 
+    def input_generation(self) -> object | None:
+        with self._lock:
+            return self._input_generation if self.status == "connected" and not self._stop.is_set() else None
+
     def send(self, raw: bytes, *, actor: str, key: str | None = None,
-             cancel_event: threading.Event | None = None) -> dict[str, Any]:
+             cancel_event: threading.Event | None = None,
+             expected_generation: object = _ANY_INPUT_GENERATION) -> dict[str, Any]:
         if not raw or len(raw) > MAX_INPUT_BYTES:
             raise TerminalError(f"输入必须为 1 到 {MAX_INPUT_BYTES} 字节。")
         initial_output = self.output.bounds()["output_end"]
+        if expected_generation is _ANY_INPUT_GENERATION:
+            expected_generation = self.input_generation()
 
         def cancelled_receipt():
             return dict(connection_id=self.connection_id, bytes_sent=0, input_output_start=initial_output,
@@ -559,22 +648,23 @@ class TerminalSession:
                 return cancelled_receipt()
             with self._lock:
                 self._check_connected()
+                if expected_generation is not self._input_generation:
+                    raise TerminalNotReady("终端连接状态已改变；本次输入未发送，请检查输出后再操作。")
                 ws = self._ws
                 output_start = self.output.bounds()["output_end"]
-                try:
-                    ws.send(raw, opcode=ABNF.OPCODE_BINARY)
-                except Exception as exc:
-                    problem = connection_error(exc)
-                else:
-                    problem = None
-                    self.bytes_sent += len(raw)
-                    self.last_input_at = utc_now()
-                    self.last_input_by = actor
-                    self.last_activity = time.monotonic()
-            if problem is not None:
-                if self._handle_disconnect(problem, ws):
+            # The send lock serializes writers. State changes can proceed once the
+            # write is admitted; an in-flight write is never retried on a new socket.
+            try:
+                ws.send(raw, opcode=ABNF.OPCODE_BINARY)
+            except Exception as exc:
+                if self._handle_disconnect(connection_error(exc), ws):
                     raise TerminalError(RECONNECTING_MESSAGE + " 本次输入未自动重放；恢复后请先检查输出。") from None
                 raise TerminalError("输入发送失败，连接已断开；请检查输出后再决定是否重试。") from None
+            with self._lock:
+                self.bytes_sent += len(raw)
+                self.last_input_at = utc_now()
+                self.last_input_by = actor
+                self.last_activity = time.monotonic()
         finally:
             self._send_lock.release()
         details: dict[str, Any] = {"bytes": len(raw)}
@@ -593,22 +683,20 @@ class TerminalSession:
             if self._stop.is_set() or self.status not in ACTIVE_STATES:
                 self._check_connected()
             self.cols, self.rows = cols, rows
-            ws = self._ws if self.status == "connected" else None
+            self._resize_requested = True
+            ws = self._ws if not self._protocol.waiting else None
         pending = ws is None
         if ws is not None:
-            try:
-                pending = not self._send_control({"type": "resize"}, expected_socket=ws)
-            except TerminalNotReady:
-                pending = True  # The latest size was saved; send it after ready.
+            pending = not self._send_control({"type": "resize"}, expected_socket=ws, initial_ready=True)
         self.manager.log.add("resize_terminal", actor=actor, connection_id=self.connection_id,
                              cols=cols, rows=rows)
         return dict(connection_id=self.connection_id, cols=cols, rows=rows, pending=pending)
 
     def close(self, *, reason: str = "disconnected", actor: str = "app", error: bool = False,
-              notify_remote: bool = True) -> None:
+              notify_remote: bool = True, expected_socket: Any = None) -> bool:
         with self._lock:
-            if self._stop.is_set():
-                return
+            if self._stop.is_set() or (expected_socket is not None and self._ws is not expected_socket):
+                return False
             self._stop.set()
             self.status = "error" if error else "disconnected"
             self.close_reason = reason
@@ -626,10 +714,14 @@ class TerminalSession:
         self.output.close()
         if ws is not None:
             self._close_socket(ws)
+        with self._lock:
+            self._close_complete = True
+            self._release_ownership_if_idle()
         self.manager.log.add("terminal_closed", actor=actor, connection_id=self.connection_id,
                              reason=reason, status=self.status,
                              message=f"会话已结束（{CLOSE_REASONS.get(reason, reason)}）。")
         self.manager.changed(self)
+        return True
 
     def add_collaborator(self, identity: str, details: dict[str, Any]) -> None:
         with self._lock:
@@ -681,40 +773,64 @@ class TerminalManager:
         self.client_factory = client_factory
         self._lock = threading.RLock()
         self._sessions: dict[str, TerminalSession] = {}
-        self._recovery_in_progress: set[tuple[str, str]] = set()
+        self._recovery_epoch = 0
         self._servers: dict[str, dict[str, Any]] = {}
         self._status: dict[str, dict[str, Any]] = {}
         self._numbers: dict[str, int] = {}
         self.catalog_updated_at: str | None = None
+        self._catalog_at: float | None = None
         self.on_event: Callable[[dict[str, Any]], None] | None = None
         self.accepting_connections = True
         self._shutdown = threading.Event()
         self._reaper = threading.Thread(target=self._reap_idle, name="mcp-idle-check", daemon=True)
         self._reaper.start()
 
+    @staticmethod
+    def _config_identity(config: AgentConfig) -> tuple[str, str]:
+        origin = terminal_key(config.base_url, "", "")[0]
+        return origin, config.cookie_header()
+
+    def update_config(self, config: AgentConfig) -> None:
+        with self._lock:
+            if self._config_identity(config) != self._config_identity(self.config):
+                self._recovery_epoch += 1
+                self._catalog_at = None
+            self.config = replace(config)
+
+    def set_accepting_connections(self, enabled: bool) -> None:
+        with self._lock:
+            if self.accepting_connections != enabled:
+                self._recovery_epoch += 1
+            self.accepting_connections = enabled
+
     def update_catalog(self, config: AgentConfig, clients: list[dict[str, Any]],
                        statuses: dict[str, dict[str, Any]]) -> None:
         with self._lock:
-            self.config = replace(config)
+            self.update_config(config)
             self._servers = {str(item["uuid"]): public_fields(item, SERVER_FIELDS)
                              for item in clients if item.get("uuid")}
             self._status = {key: public_fields(value, STATUS_FIELDS) for key, value in statuses.items()}
             self.catalog_updated_at = utc_now()
+            self._catalog_at = time.monotonic()
 
     def refresh_catalog(self) -> None:
         with self._lock:
             config = replace(self.config)
+            epoch = self._recovery_epoch
         client = self.client_factory(config)
         try:
             clients = client.get_clients()
             status = normalize_latest_status(client.get_latest_status())
-            self.update_catalog(config, clients, status)
         except Exception as exc:
             raise TerminalError(connection_error(exc)) from None
         finally:
             session = getattr(client, "session", None)
             if session is not None:
                 session.close()
+        with self._lock:
+            if epoch != self._recovery_epoch or self._config_identity(config) != self._config_identity(self.config):
+                raise TerminalError("面板或登录状态已改变，请重新刷新目录。")
+            self.update_catalog(self.config, clients, status)
 
     def list_terminals(self, query: str = "") -> dict[str, Any]:
         with self._lock:
@@ -769,31 +885,49 @@ class TerminalManager:
                 self._sessions.pop(key, None)
         return len(closed)
 
-    def _recovery_config(self, server_uuid: str) -> AgentConfig:
+    def recovery_generation(self) -> int:
         with self._lock:
-            if self._shutdown.is_set():
-                raise TerminalError("程序正在退出。")
+            return self._recovery_epoch
+
+    def _recovery_config(self, server_uuid: str, expected_epoch: int | None = None) -> tuple[AgentConfig, int]:
+        with self._lock:
+            if self._shutdown.is_set() or not self.accepting_connections:
+                raise TerminalError("MCP 已停止或正在退出。")
+            if expected_epoch is not None and expected_epoch != self._recovery_epoch:
+                raise TerminalError("面板或登录状态已改变，或 MCP 服务已重启；请关闭并重新打开恢复列表。")
             if server_uuid not in self._servers:
                 raise TerminalError("请先选择已加载的服务器。")
-            return replace(self.config)
+            return replace(self.config), self._recovery_epoch
 
-    def _validate_recovery_config(self, server_uuid: str, config: AgentConfig) -> None:
-        current = self._recovery_config(server_uuid)
-        if current.base_url != config.base_url or current.cookie_header() != config.cookie_header():
-            raise TerminalError("面板或登录状态已改变，请关闭并重新打开恢复列表。")
+    def _validate_recovery_config(self, server_uuid: str, config: AgentConfig, epoch: int) -> None:
+        current, current_epoch = self._recovery_config(server_uuid)
+        if epoch != current_epoch or self._config_identity(current) != self._config_identity(config):
+            raise TerminalError("面板或登录状态已改变，或 MCP 服务已重启；请关闭并重新打开恢复列表。")
 
-    def _recovery_rpc(self, config: AgentConfig, method: str, value: str):
-        client = self.client_factory(config)
+    def _recovery_rpc(self, config: AgentConfig, method: str, value: str, *,
+                      preflight: Callable[[], None] | None = None, destructive: bool = False):
+        client = None
+        attempted = False
         try:
-            return getattr(client, method)(value)
+            client = self.client_factory(config)
+            rpc = getattr(client, method)
+            if preflight is not None:
+                preflight()
+            attempted = True
+            return rpc(value)
         except KomariRecoveryAuthError:
             raise TerminalRecoveryAuthError("当前登录无权管理恢复会话；请确认使用面板管理员账号。") from None
         except KomariUnsupportedError:
             raise TerminalRecoveryUnsupported("这个面板版本不支持恢复会话管理；本地自动续接不受影响。") from None
+        except KomariRecoveryOutcomeUnknown:
+            raise TerminalRecoveryOutcomeUnknown("终止结果未确认，请先刷新列表核对，不要直接重试。") from None
         except KomariError as exc:
-            # Follow the client contract: surface only bounded credential-free diagnostics.
-            raise TerminalError(str(exc)) from None
+            raise TerminalError(str(exc)) from None  # Recovery client emits credential-free diagnostics.
+        except TerminalError:
+            raise
         except Exception as exc:
+            if destructive and attempted:
+                raise TerminalRecoveryOutcomeUnknown("终止结果未确认，请先刷新列表核对，不要直接重试。") from None
             raise TerminalError(connection_error(exc)) from None
         finally:
             session = getattr(client, "session", None)
@@ -801,52 +935,60 @@ class TerminalManager:
                 try:
                     session.close()
                 except Exception:
-                    pass
+                    pass  # The request result takes priority over HTTP cleanup.
 
-    def _has_active_recovery(self, server_uuid: str, request_id: str, config: AgentConfig) -> bool:
-        # Caller holds the manager lock. Avoid taking session locks in the opposite order
-        # of TerminalSession.close() → manager.changed().
-        return any(session.server["uuid"] == server_uuid and session.remote_request_id == request_id
-                   and session.status in ACTIVE_STATES and session.config.base_url == config.base_url
-                   and session.config.cookie_header() == config.cookie_header()
-                   for session in self._sessions.values())
+    def list_recoverable(self, server_uuid: str, *, expected_epoch: int | None = None) -> list[dict[str, Any]]:
+        config, epoch = self._recovery_config(server_uuid, expected_epoch)
 
-    def list_recoverable(self, server_uuid: str) -> list[dict[str, Any]]:
-        config = self._recovery_config(server_uuid)
-        rows = self._recovery_rpc(config, "list_recoverable_terminal_sessions", server_uuid)
+        def preflight():
+            self._validate_recovery_config(server_uuid, config, epoch)
+        rows = self._recovery_rpc(config, "list_recoverable_terminal_sessions", server_uuid, preflight=preflight)
         with self._lock:
-            self._validate_recovery_config(server_uuid, config)
+            preflight()
             return [row for row in rows
-                    if (server_uuid, row["request_id"]) not in self._recovery_in_progress
-                    and not self._has_active_recovery(server_uuid, row["request_id"], config)]
+                    if not TERMINAL_OWNERSHIP.occupied(terminal_key(config.base_url, server_uuid, row["request_id"]))]
 
     @contextmanager
-    def _selected_recovery(self, server_uuid: str, request_id: str):
-        config = self._recovery_config(server_uuid)
-        key = (server_uuid, request_id)
-        with self._lock:
-            if key in self._recovery_in_progress or self._has_active_recovery(server_uuid, request_id, config):
-                raise TerminalError("该会话正在被本程序恢复或使用，请查看打开的终端窗口。")
-            self._recovery_in_progress.add(key)
+    def _selected_recovery(self, server_uuid: str, request_id: str, expected_epoch: int | None):
+        config, epoch = self._recovery_config(server_uuid, expected_epoch)
+        key = terminal_key(config.base_url, server_uuid, request_id)
+        reservation = _RecoveryReservation()
+        if not TERMINAL_OWNERSHIP.claim(key, reservation):
+            raise TerminalError("该会话正在被本程序恢复或使用，请查看打开的终端窗口。")
         try:
-            rows = self._recovery_rpc(config, "list_recoverable_terminal_sessions", server_uuid)
-            if not any(row["request_id"] == request_id for row in rows):
+            def preflight():
+                self._validate_recovery_config(server_uuid, config, epoch)
+            rows = self._recovery_rpc(config, "list_recoverable_terminal_sessions", server_uuid, preflight=preflight)
+            row = next((row for row in rows if row["request_id"] == request_id), None)
+            if row is None:
                 raise TerminalError("该会话已过期、已被恢复或已结束，请刷新列表。")
-            self._validate_recovery_config(server_uuid, config)
-            yield config
+            preflight()
+            yield config, epoch, key, reservation, row, preflight
         finally:
-            with self._lock:
-                self._recovery_in_progress.discard(key)
+            TERMINAL_OWNERSHIP.release(key, reservation)
 
     def resume_recoverable(self, server_uuid: str, request_id: str, *, label: str = "",
-                           actor: str = "gui") -> dict[str, Any]:
-        with self._selected_recovery(server_uuid, request_id) as config:
+                           actor: str = "gui", expected_epoch: int | None = None) -> dict[str, Any]:
+        with self._selected_recovery(server_uuid, request_id, expected_epoch) as (config, epoch, key, reservation, row, _):
+            # With neither an attached Agent nor an online node, the upstream attach
+            # would try a new dispatch and can prematurely discard this retained PTY.
+            with self._lock:
+                if (row.get("agent_connected") is False and self._catalog_at is not None
+                        and time.monotonic() - self._catalog_at < RECOVERY_STATUS_FRESH_SECONDS
+                        and self._status.get(server_uuid, {}).get("online") is False):
+                    raise TerminalRecoveryNodeOffline("节点当前显示离线，请刷新服务器并等节点上线后再恢复。")
             return self._open(server_uuid, label=label, cols=120, rows=36, two_fa_code="",
-                              actor=actor, request_id=request_id, recovery_config=config)
+                              actor=actor, request_id=request_id, recovery=(config, epoch, key, reservation))
 
-    def terminate_recoverable(self, server_uuid: str, request_id: str, *, actor: str = "gui") -> bool:
-        with self._selected_recovery(server_uuid, request_id) as config:
-            terminated = self._recovery_rpc(config, "terminate_recoverable_terminal_session", request_id)
+    def terminate_recoverable(self, server_uuid: str, request_id: str, *, actor: str = "gui",
+                              expected_epoch: int | None = None) -> bool:
+        with self._selected_recovery(server_uuid, request_id, expected_epoch) as (config, _, _, _, _, preflight):
+            try:
+                terminated = self._recovery_rpc(config, "terminate_recoverable_terminal_session", request_id,
+                                                preflight=preflight, destructive=True)
+            except TerminalRecoveryOutcomeUnknown:
+                self.log.add("recoverable_session_termination_unknown", actor=actor, server_uuid=server_uuid)
+                raise
         self.log.add("recoverable_session_termination", actor=actor, server_uuid=server_uuid,
                      terminated=terminated)
         return terminated
@@ -857,7 +999,8 @@ class TerminalManager:
                           two_fa_code=two_fa_code, actor=actor)
 
     def _open(self, server_uuid: str, *, label: str, cols: int, rows: int, two_fa_code: str,
-              actor: str, request_id: str = "", recovery_config: AgentConfig | None = None) -> dict[str, Any]:
+              actor: str, request_id: str = "",
+              recovery: tuple[AgentConfig, int, TerminalKey, _RecoveryReservation] | None = None) -> dict[str, Any]:
         if not 20 <= cols <= 500 or not 8 <= rows <= 300:
             raise TerminalError("终端尺寸范围：cols 20–500，rows 8–300。")
         with self._lock:
@@ -871,16 +1014,32 @@ class TerminalManager:
                 raise TerminalError(f"已达到 {MAX_CONNECTIONS} 个活动窗口上限，请先断开不用的窗口。")
             before = sum(item.server["uuid"] == server_uuid for item in active)
             self._numbers[server_uuid] = self._numbers.get(server_uuid, 0) + 1
-            if recovery_config is not None:
-                self._validate_recovery_config(server_uuid, recovery_config)
-            session = TerminalSession(self, dict(server), recovery_config or replace(self.config), label, actor,
+            recovery_config = recovery[0] if recovery is not None else replace(self.config)
+            if recovery is not None:
+                _, epoch, key, reservation = recovery
+                self._validate_recovery_config(server_uuid, recovery_config, epoch)
+            session = TerminalSession(self, dict(server), recovery_config, label, actor,
                                       self._numbers[server_uuid], cols, rows)
-            session.resumed_from_panel = bool(request_id)
+            if recovery is not None:
+                if not TERMINAL_OWNERSHIP.claim(key, session, transfer_from=reservation):
+                    raise TerminalError("该终端已被本程序使用，请刷新列表。")
+                session._owned_key = key
+                session.resumed_from_panel = True
+                session._resize_requested = False  # Preserve the original PTY's size until user resizes.
             self._sessions[session.connection_id] = session
-        self.changed(session)
-        self.log.add("terminal_connecting", actor=actor, connection_id=session.connection_id,
-                     server_uuid=server_uuid, existing_windows=before)
-        session.connect(two_fa_code, request_id=request_id)
+        def preflight():
+            if recovery is not None:
+                self._validate_recovery_config(server_uuid, recovery_config, epoch)
+
+        try:
+            self.changed(session)
+            self.log.add("terminal_connecting", actor=actor, connection_id=session.connection_id,
+                         server_uuid=server_uuid, existing_windows=before)
+            preflight()
+            session.connect(two_fa_code, request_id=request_id, preflight=preflight)
+        except Exception:
+            session.close(reason="终端未能打开", error=True, notify_remote=False)
+            raise
         current = sum(item.server["uuid"] == server_uuid and item.status in ACTIVE_STATES
                       for item in self.sessions())
         return dict(connection=session.snapshot(), already_open_windows=before,
@@ -920,7 +1079,7 @@ class TerminalManager:
                         session.close(reason="idle_timeout")
 
     def shutdown(self) -> None:
-        self.accepting_connections = False
+        self.set_accepting_connections(False)
         self._shutdown.set()
         self.disconnect_all()
         deadline = time.monotonic() + 3

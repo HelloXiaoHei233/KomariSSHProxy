@@ -10,13 +10,15 @@ import queue
 import re
 import threading
 from typing import Any, Callable
+from weakref import ReferenceType, ref
 
 from PyQt6 import QtCore, QtGui, QtWidgets
 
 from config import AgentConfig, generate_mcp_password
 from mcp_server import McpRuntime, agent_instructions, validate_password, validate_public_url
-from terminal_sessions import (ACTIVE_STATES, KEYS, STATUS_LABELS, TerminalError,
-                               TerminalRecoveryAuthError, TerminalRecoveryUnsupported)
+from terminal_sessions import (ACTIVE_STATES, CLOSE_REASONS, KEYS, STATUS_LABELS, TerminalError, TerminalManager,
+                               TerminalRecoveryAuthError, TerminalRecoveryNodeOffline, TerminalRecoveryOutcomeUnknown,
+                               TerminalRecoveryUnsupported)
 from ui_controls import AppCheckBox, AppComboBox, AppLineEdit, AppPlainTextEdit, AppSpinBox, FramelessWindow, TitleBar
 
 
@@ -100,6 +102,7 @@ def password_row(value: str):
 
 # 错误标红、重连中标黄；其余状态沿用默认文字颜色。
 STATUS_COLORS = {"error": "#ff7d7d", "reconnecting": "#e6b422"}
+INPUT_NOTICE_MS = 3500
 
 
 def fill_table(widget: QtWidgets.QTableWidget, rows: list[list[Any]], *,
@@ -246,9 +249,8 @@ class TerminalWindow(FramelessWindow):
         self.status.setTextFormat(QtCore.Qt.TextFormat.PlainText)
         self.status.setWordWrap(True)
         self.output = TerminalPreview()
-        self._accept_input = False
-        self.output.input_requested.connect(self._queue_input)
-        self.output.key_requested.connect(lambda key: self._queue_input(KEYS[key], key))
+        self.output.input_requested.connect(lambda raw: page.queue_input(connection_id, raw))
+        self.output.key_requested.connect(lambda key: page.queue_input(connection_id, KEYS[key], key))
         details = button("连接详情")
         details.clicked.connect(lambda: page.show_connection_details(connection_id))
         export = button("导出保留的输出")
@@ -261,6 +263,14 @@ class TerminalWindow(FramelessWindow):
         layout = QtWidgets.QVBoxLayout(content)
         layout.setContentsMargins(12, 12, 12, 12)
         layout.addLayout(top)
+        self.input_notice = QtWidgets.QLabel()
+        self.input_notice.setTextFormat(QtCore.Qt.TextFormat.PlainText)
+        self.input_notice.setWordWrap(True)
+        self.input_notice.hide()
+        self.input_notice_timer = QtCore.QTimer(self)
+        self.input_notice_timer.setSingleShot(True)
+        self.input_notice_timer.timeout.connect(self.input_notice.hide)
+        layout.addWidget(self.input_notice)
         layout.addWidget(self.output, 1)
         shell = QtWidgets.QFrame()
         shell.setObjectName("AppShell")
@@ -279,17 +289,20 @@ class TerminalWindow(FramelessWindow):
         self.timer.setInterval(100)
         self.timer.timeout.connect(self.poll)
 
-    def _queue_input(self, raw: bytes, key: str | None = None) -> None:
-        if self._accept_input:
-            self.page.queue_input(self.connection_id, raw, key)
+    def show_input_notice(self, message: str) -> None:
+        self.input_notice.setText(message)
+        self.input_notice.show()
+        self.input_notice_timer.start(INPUT_NOTICE_MS)
 
     def poll(self) -> None:
         try:
             session = self.page.runtime.manager.get(self.connection_id)
             state = session.snapshot()
             self.setWindowTitle(f"{state['label']} · {self.connection_id[:8]}")
-            self._accept_input = state["status"] == "connected"
             label = STATUS_LABELS.get(state["status"], state["status"])
+            if state["status"] not in ACTIVE_STATES:
+                if reason := CLOSE_REASONS.get(state.get("close_reason")):
+                    label += f"（{reason}）"
             rtt = state.get("heartbeat_rtt_ms")
             latency = f" · Agent 往返 {rtt} ms" if rtt is not None else ""
             self.status.setText(f"{label} · {state['server'].get('name', '')} · 协助者 {len(state['collaborators'])} · 收 {state['bytes_received']} B / 发 {state['bytes_sent']} B{latency}")
@@ -319,7 +332,6 @@ class TerminalWindow(FramelessWindow):
                 if follow:
                     bar.setValue(bar.maximum())
         except TerminalError as exc:
-            self._accept_input = False
             self.status.setText(str(exc))
             self.timer.stop()
 
@@ -361,9 +373,11 @@ class RecoverableSessionsDialog(QtWidgets.QDialog):
         self._server_name = server_name
         self._manager = page.runtime.manager
         self._binding = recovery_binding(page.config)
+        self._epoch = self._manager.recovery_generation()
         self._active = True
         self._busy = False
         self._unsupported = False
+        self._action_status_token = None
         self.setAttribute(QtCore.Qt.WidgetAttribute.WA_DeleteOnClose)
         self.setWindowTitle("可恢复的终端会话")
         self.resize(540, 360)
@@ -372,9 +386,12 @@ class RecoverableSessionsDialog(QtWidgets.QDialog):
         heading = QtWidgets.QLabel(f"服务器：{server_name}")
         heading.setTextFormat(QtCore.Qt.TextFormat.PlainText)
         heading.setWordWrap(True)
-        self.status = QtWidgets.QLabel("点击「刷新列表」查看此服务器上由当前账号保留的会话。")
-        self.status.setTextFormat(QtCore.Qt.TextFormat.PlainText)
-        self.status.setWordWrap(True)
+        self.list_status = QtWidgets.QLabel("点击「刷新列表」查看此服务器上由当前账号保留的会话。")
+        self.status = QtWidgets.QLabel()
+        self.status.hide()
+        for label in (self.list_status, self.status):
+            label.setTextFormat(QtCore.Qt.TextFormat.PlainText)
+            label.setWordWrap(True)
         self.sessions = table(["会话标识（缩写）", "Agent 状态"])
         self.sessions.itemSelectionChanged.connect(self._update_buttons)
         self.refresh_btn = button("刷新列表")
@@ -392,6 +409,7 @@ class RecoverableSessionsDialog(QtWidgets.QDialog):
         actions.addWidget(close_btn)
         layout.addWidget(heading)
         layout.addWidget(self.status)
+        layout.addWidget(self.list_status)
         layout.addWidget(self.sessions, 1)
         layout.addLayout(actions)
         self._update_buttons()
@@ -399,11 +417,14 @@ class RecoverableSessionsDialog(QtWidgets.QDialog):
     def _finish(self) -> None:
         self._active = False
 
-    def _current(self) -> bool:
-        return (self._active and not self.page._closed and self.page.runtime.http.running
-                and self.page.runtime.manager is self._manager
-                and self.page.servers.currentData() == self.server_uuid
+    def _same_page_account(self) -> bool:
+        return (not self.page._closed and self.page.runtime.manager is self._manager
                 and recovery_binding(self.page.config) == self._binding)
+
+    def _current(self) -> bool:
+        return (self._active and self._same_page_account() and self.page.runtime.http.running
+                and self.page.servers.currentData() == self.server_uuid
+                and self._manager.recovery_generation() == self._epoch)
 
     def _selection(self) -> str | None:
         return selected_id(self.sessions) if self.sessions.selectionModel().hasSelection() else None
@@ -415,20 +436,34 @@ class RecoverableSessionsDialog(QtWidgets.QDialog):
         self.resume_btn.setEnabled(selected)
         self.terminate_btn.setEnabled(selected)
 
-    def _run(self, action: Callable, callback: Callable, *, text: str, prior: str = "") -> None:
+    def _set_action_status(self, message: str) -> None:
+        self.status.setText(message)
+        self.status.setVisible(bool(message))
+
+    def _run(self, action: Callable, callback: Callable, *, text: str, modifying: bool = False) -> None:
         if self._busy or self._unsupported or not self._current():
             return
         self._busy = True
-        self.status.setText(text)
+        if modifying:
+            self._action_status_token = object()
+            self._set_action_status(text)
+        else:
+            self.list_status.setText(text)
         self._update_buttons()
-        manager, binding = self._manager, self._binding
+        manager, binding, epoch = self._manager, self._binding, self._epoch
 
         def work():
             # No widget access on the worker thread. The manager also revalidates the target.
             if recovery_binding(manager.config) != binding:
                 return "auth", None
+            if manager.recovery_generation() != epoch:
+                return "changed", None
             try:
-                return "ok", action()
+                return "ok", action(epoch)
+            except TerminalRecoveryOutcomeUnknown:
+                return "unknown", None
+            except TerminalRecoveryNodeOffline:
+                return "offline", None
             except TerminalRecoveryUnsupported:
                 return "unsupported", None
             except TerminalRecoveryAuthError:
@@ -438,45 +473,61 @@ class RecoverableSessionsDialog(QtWidgets.QDialog):
                 return "error", None
 
         def done(result):
-            if not self._current():
+            if not self._same_page_account():
                 return
-            self._busy = False
             outcome, value = result
+            current = self._current()
+            if not current and not modifying:
+                return
+            if recovery_binding(manager.config) != binding:
+                outcome, value = "auth", None
+            self._busy = False
             if outcome == "ok":
                 callback(value)
             else:
-                self._unsupported = outcome == "unsupported"
-                self.sessions.clearSelection()
-                self.sessions.setRowCount(0)
                 message = {
                     "unsupported": "此面板不支持管理可恢复会话；新建终端仍可使用。",
                     "auth": "没有权限或面板登录已失效。请检查管理员身份或重新登录。",
+                    "changed": "MCP 服务状态已改变。请重新打开恢复列表。",
+                    "unknown": "终止请求结果不明。先刷新列表核对，不要直接重试。",
+                    "offline": "节点当前离线。请到终端页点「刷新服务器」，等节点上线后再恢复。",
                     "error": "面板操作失败。请刷新列表，确认会话是否仍然存在。",
                 }[outcome]
-                self.status.setText(f"{prior} {message}" if prior else message)
-            self._update_buttons()
+                if modifying:
+                    self.page.notice.setText(f"{self._server_name}：{message}")
+                if current and outcome == "offline":
+                    # The detached row is still valid. Re-querying it cannot refresh node status.
+                    self._set_action_status(message)
+                elif current:
+                    self._unsupported = outcome == "unsupported"
+                    self.sessions.clearSelection()
+                    self.sessions.setRowCount(0)
+                    if modifying:
+                        self._set_action_status(message)
+                        self.list_status.setText("请刷新列表以核对当前会话。")
+                    else:
+                        self.list_status.setText(message)
+            if current:
+                self._update_buttons()
 
         self.page.run_task(work, done)
 
-    def refresh_list(self, *, prior: str = "") -> None:
+    def refresh_list(self) -> None:
         def update(rows):
-            seen = set()
             entries = []
-            for item in rows:
-                identity = item.get("request_id")
-                if item.get("uuid") != self.server_uuid or not identity or identity in seen:
-                    continue
-                seen.add(identity)
-                abbreviated = f"{identity[:8]}…" if len(identity) > 8 else f"会话 {len(entries) + 1}"
-                entries.append([identity, abbreviated, "已连接" if item.get("agent_connected") else "等待重连"])
+            # The recovery client validates node scope and rejects duplicate rows.
+            for index, item in enumerate(rows, 1):
+                identity = item["request_id"]
+                abbreviated = f"{identity[:8]}…" if len(identity) > 8 else f"会话 {index}"
+                entries.append([identity, abbreviated, "已连接" if item["agent_connected"] else "等待重连"])
             self.sessions.clearSelection()
             self.sessions.setRowCount(0)
             fill_table(self.sessions, entries)
             message = f"有 {len(entries)} 个可恢复会话。" if entries else "此服务器没有可恢复的会话。"
-            self.status.setText(f"{prior} {message}" if prior else message)
+            self.list_status.setText(message)
 
-        self._run(lambda: self._manager.list_recoverable(self.server_uuid), update,
-                  text=f"{prior} 正在查询…" if prior else "正在查询可恢复的会话…", prior=prior)
+        self._run(lambda epoch: self._manager.list_recoverable(self.server_uuid, expected_epoch=epoch), update,
+                  text="正在查询可恢复的会话…")
 
     def resume_selected(self) -> None:
         identity = self._selection()
@@ -485,21 +536,18 @@ class RecoverableSessionsDialog(QtWidgets.QDialog):
         label = self.page.label.text()
 
         def restored(result):
-            state = result["connection"]
-            connection_id = state["connection_id"]
-            self.page._shown.add(connection_id)
-            self.page.open_window(connection_id)
-            if state["status"] == "connected":
-                message = "已恢复原终端。"
-            elif state["status"] in ACTIVE_STATES:
-                message = "已打开恢复窗口，等待原终端就绪。"
-            else:
-                message = "未能恢复原终端；请查看窗口状态。"
-            self.page.notice.setText(message)
-            self.refresh_list(prior=message)
+            connection_id = result["connection"]["connection_id"]
+            current = self._current()
+            if current:
+                self.page.open_window(connection_id)
+            self.page.watch_recovery(connection_id, self._server_name, self._manager,
+                                     self._binding, ref(self), self._action_status_token)
+            if current:
+                self.refresh_list()
 
-        self._run(lambda: self._manager.resume_recoverable(self.server_uuid, identity, label=label, actor="gui"),
-                  restored, text="正在重新连接选中的终端…")
+        self._run(lambda epoch: self._manager.resume_recoverable(self.server_uuid, identity, label=label,
+                                                               actor="gui", expected_epoch=epoch),
+                  restored, text="正在重新连接选中的终端…", modifying=True)
 
     def _confirm_termination(self, abbreviated: str) -> bool:
         prompt = QtWidgets.QMessageBox(self)
@@ -523,11 +571,14 @@ class RecoverableSessionsDialog(QtWidgets.QDialog):
         def finished(terminated):
             message = ("面板已终止选中的会话。" if terminated
                        else "未终止任何会话；选中的会话可能已恢复或过期。")
-            self.page.notice.setText(message)
-            self.refresh_list(prior=message)
+            self.page.notice.setText(f"{self._server_name}：{message}")
+            if self._current():
+                self._set_action_status(message)
+                self.refresh_list()
 
-        self._run(lambda: self._manager.terminate_recoverable(self.server_uuid, identity, actor="gui"),
-                  finished, text="正在终止选中的终端…")
+        self._run(lambda epoch: self._manager.terminate_recoverable(self.server_uuid, identity, actor="gui",
+                                                                  expected_epoch=epoch),
+                  finished, text="正在终止选中的终端…", modifying=True)
 
 
 class McpPage(QtWidgets.QWidget):
@@ -536,6 +587,7 @@ class McpPage(QtWidgets.QWidget):
     session_changed = QtCore.pyqtSignal(object)
     task_done = QtCore.pyqtSignal(object, object)
     task_failed = QtCore.pyqtSignal(str)
+    input_failed = QtCore.pyqtSignal(str, str)
 
     def __init__(self, runtime: McpRuntime, config: AgentConfig, save_config: Callable[[AgentConfig], None]):
         super().__init__()
@@ -544,6 +596,7 @@ class McpPage(QtWidgets.QWidget):
         self.save_config = save_config
         self.windows: dict[str, TerminalWindow] = {}
         self._recovery_dialog: RecoverableSessionsDialog | None = None
+        self._recovery_watches: dict[str, Callable[[], bool]] = {}
         self._shown: set[str] = set()
         self._closed = False
         self._busy = False
@@ -551,6 +604,7 @@ class McpPage(QtWidgets.QWidget):
         self._inputs: queue.Queue = queue.Queue(maxsize=1024)
         self.task_done.connect(self._task_done)
         self.task_failed.connect(self.show_error)
+        self.input_failed.connect(self._show_input_failure)
         self.session_changed.connect(self.on_session_changed)
         runtime.manager.on_event = self.session_changed.emit
         self._build()
@@ -753,6 +807,9 @@ class McpPage(QtWidgets.QWidget):
         return config
 
     def load_config(self, config: AgentConfig) -> None:
+        if recovery_binding(self.config) != recovery_binding(config):
+            self._recovery_watches.clear()
+            self.notice.clear()
         self.config = config
         self._check_recovery_dialog()
         with QtCore.QSignalBlocker(self.auto_open):
@@ -857,6 +914,38 @@ class McpPage(QtWidgets.QWidget):
         dialog, self._recovery_dialog = self._recovery_dialog, None
         if dialog is not None:
             dialog.reject()
+
+    def watch_recovery(self, identity: str, server_name: str, manager: TerminalManager, binding: bytes,
+                       dialog_ref: ReferenceType[RecoverableSessionsDialog], action_token: object) -> None:
+        """Track the managed session, independently of the chooser's list refresh or lifetime."""
+        def watch() -> bool:
+            if (self._closed or self.runtime.manager is not manager
+                    or recovery_binding(self.config) != binding
+                    or recovery_binding(manager.config) != binding):
+                return True
+            try:
+                state = manager.get(identity).snapshot()
+            except TerminalError:
+                message, finished = "无法查看恢复状态，请核对终端窗口列表。", True
+            else:
+                status = state["status"]
+                finished = status == "connected" or status not in ACTIVE_STATES
+                if status == "connected":
+                    message = "已恢复原终端，可从终端窗口列表打开。"
+                elif not finished:
+                    message = "正在等待原终端就绪。"
+                elif state.get("close_reason") == "recoverable_unavailable":
+                    message = "原终端已过期、已结束或已被其他窗口恢复。未新建终端。"
+                else:
+                    message = "未能恢复原终端，请查看连接详情。"
+            self.notice.setText(f"{server_name} · {identity[:8]}：{message}")
+            dialog = dialog_ref()
+            if dialog is not None and dialog._current() and dialog._action_status_token is action_token:
+                dialog._set_action_status(message)
+            return finished
+
+        if not watch():
+            self._recovery_watches[identity] = watch
 
     def purge_closed(self) -> None:
         """清除列表里已断开/出错的记录，避免窗口历史无限堆积。"""
@@ -970,20 +1059,34 @@ class McpPage(QtWidgets.QWidget):
 
     def queue_input(self, identity: str, raw: bytes, key: str | None = None) -> None:
         try:
-            self._inputs.put_nowait((identity, raw, key))
+            session = self.runtime.manager.get(identity)
+            generation = session.input_generation()
+            if generation is None:
+                self._show_input_failure(identity, "终端尚未就绪，本次输入未发送。")
+                return
+            self._inputs.put_nowait((session, generation, raw, key))
+        except TerminalError as exc:
+            self._show_input_failure(identity, str(exc))
         except queue.Full:
-            self.show_error("输入队列已满，请等待终端响应后重试。")
+            self._show_input_failure(identity, "输入队列已满，请等待终端响应后重试。")
+
+    def _show_input_failure(self, identity: str, message: str) -> None:
+        if self._closed:
+            return
+        self.notice.setText(message)
+        if (window := self.windows.get(identity)) is not None and window.isVisible():
+            window.show_input_notice(message)
 
     def _input_worker(self) -> None:
         while not self._closed:
             try:
-                identity, raw, key = self._inputs.get(timeout=0.2)
+                session, generation, raw, key = self._inputs.get(timeout=0.2)
             except queue.Empty:
                 continue
             try:
-                self.runtime.manager.get(identity).send(raw, actor="gui", key=key)
+                session.send(raw, actor="gui", key=key, expected_generation=generation)
             except TerminalError as exc:
-                self.task_failed.emit(str(exc))
+                self.input_failed.emit(session.connection_id, str(exc))
             finally:
                 self._inputs.task_done()
 
@@ -1010,6 +1113,8 @@ class McpPage(QtWidgets.QWidget):
 
     def on_session_changed(self, session: dict) -> None:
         identity = session["connection_id"]
+        if (watch := self._recovery_watches.get(identity)) is not None and watch():
+            self._recovery_watches.pop(identity, None)
         if session["status"] == "connected" and identity not in self._shown:
             self._shown.add(identity)
             if self.auto_open.isChecked() and not self._closed and not session.get("resumed_from_panel"):
@@ -1080,6 +1185,7 @@ class McpPage(QtWidgets.QWidget):
 
     def shutdown(self) -> None:
         self._closed = True
+        self._recovery_watches.clear()
         self._close_recovery_dialog()
         self.timer.stop()
         self.runtime.manager.on_event = None

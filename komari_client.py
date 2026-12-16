@@ -1,10 +1,11 @@
 from __future__ import annotations
 
-import json
+from contextlib import suppress
+from http import HTTPStatus
 import re
 import ssl
 from typing import Any
-from urllib.parse import quote, urlencode, urljoin, urlparse
+from urllib.parse import quote, urlencode, urljoin, urlparse, urlsplit, urlunsplit
 
 import requests
 import websocket
@@ -25,6 +26,10 @@ class KomariRecoveryAuthError(KomariError):
     """The panel rejected the caller's identity or terminal permissions."""
 
 
+class KomariRecoveryOutcomeUnknown(KomariError):
+    """Termination may have taken effect, but no reliable receipt was returned."""
+
+
 class KomariResponseError(KomariError):
     """Safe response diagnostics: never include response bodies or URL queries."""
 
@@ -33,6 +38,23 @@ class KomariResponseError(KomariError):
         endpoint = urlparse(path).path
         kind = "HTML 页面" if content_type.split(";", 1)[0].strip().lower() == "text/html" else "非 JSON 响应"
         super().__init__(f"面板接口 {endpoint} 返回了{kind}（HTTP {status_code}）；请检查面板版本或站点访问限制。")
+
+
+def terminal_panel_base_url(value: str) -> str:
+    """Canonical panel base for WebSocket, HTTP routing, and session ownership."""
+    base_url = normalize_base_url(value)
+    invalid = "请设置有效的 HTTP 或 HTTPS 面板基础地址。"
+    try:
+        parsed = urlsplit(base_url)
+        if (parsed.scheme not in {"http", "https"} or not parsed.hostname
+                or parsed.username is not None or parsed.query or parsed.fragment):
+            raise KomariError(invalid)
+        # Prepare without sending. Match the HTTP client's path joining and URL
+        # quoting, including existing reserved escapes such as %2F and IDNA hosts.
+        prepared = requests.Request("GET", urljoin(base_url + "/", ".")).prepare()
+    except (ValueError, requests.RequestException):
+        raise KomariError(invalid) from None
+    return prepared.url.rstrip("/")
 
 
 class KomariClient:
@@ -150,10 +172,15 @@ class KomariClient:
             return payload.get("result")
         raise KomariError("RPC2 响应格式不正确")
 
-    def _recovery_rpc(self, method: str, params: dict[str, str], action: str) -> Any:
+    def _recovery_rpc(self, method: str, params: dict[str, str], action: str, *, mutating: bool = False) -> Any:
         # Inspect the HTTP status before decoding even an HTML login response.
         # Never replay a termination POST on redirect or echo an opaque request_id
         # from a backend error. Other RPC consumers retain their original errors.
+        def uncertain(detail: str) -> KomariError:
+            if mutating:
+                return KomariRecoveryOutcomeUnknown(f"{action}结果不明：{detail}；请刷新列表核对。")
+            return KomariError(f"{action}失败：{detail}")
+
         body = {"jsonrpc": "2.0", "method": method, "id": 1, "params": params}
         try:
             with self.raw_request("POST", "/api/rpc2", json_body=body, allow_redirects=False) as response:
@@ -161,30 +188,42 @@ class KomariClient:
                 if status in (401, 403):
                     raise KomariRecoveryAuthError(f"{action}失败：请检查登录状态和管理员权限（HTTP {status}）")
                 if status != 200:
-                    raise KomariError(f"{action}失败（HTTP {status}）")
+                    # Most 3xx/4xx are explicit rejections. 408, 5xx, or a
+                    # success status without a receipt cannot confirm no change.
+                    if 300 <= status < 500 and status != HTTPStatus.REQUEST_TIMEOUT:
+                        raise KomariError(f"{action}失败（HTTP {status}）")
+                    raise uncertain(f"HTTP {status}")
                 payload = self._read_json(response, path="/api/rpc2")
         except KomariResponseError:
-            raise KomariError(f"{action}失败：面板未返回 JSON") from None
+            raise uncertain("面板未返回 JSON") from None
+        except (requests.exceptions.ConnectTimeout, requests.exceptions.InvalidURL,
+                requests.exceptions.InvalidHeader, requests.exceptions.InvalidSchema,
+                requests.exceptions.MissingSchema):
+            raise KomariError(f"{action}失败：未能发出请求") from None
         except requests.RequestException:
-            raise KomariError(f"{action}失败：网络请求异常") from None
+            raise uncertain("网络请求异常") from None
 
         if (not isinstance(payload, dict) or payload.get("jsonrpc") != "2.0"
                 or type(payload.get("id")) is not int or payload["id"] != body["id"]
                 or ("result" in payload) == ("error" in payload)):
-            raise KomariError(f"{action}失败：RPC2 响应格式不正确")
+            raise uncertain("RPC2 响应格式不正确")
         if "result" in payload:
             return payload["result"]
         error = payload["error"]
         if (not isinstance(error, dict) or type(error.get("code")) is not int
                 or not isinstance(error.get("message"), str)):
-            raise KomariError(f"{action}失败：RPC2 错误格式不正确")
+            raise uncertain("RPC2 错误格式不正确")
         code = error["code"]
         # Komari 1.6.1 pkg/rpc/invoke.go returns the missing method as data.
         if code == -32601 and error.get("data", method) == method:
             raise KomariUnsupportedError(f"当前面板不支持{action}")
         if code in (-32040, -32041):
             raise KomariRecoveryAuthError(f"{action}失败：请检查登录状态和管理员权限（RPC {code}）")
-        raise KomariError(f"{action}失败（RPC {code}）")
+        # Standard parse/request/param errors are known rejections. Other
+        # execution errors may occur after the panel has applied the change.
+        if code in (-32700, -32600, -32602):
+            raise KomariError(f"{action}失败（RPC {code}）")
+        raise uncertain(f"RPC {code}")
 
     def list_recoverable_terminal_sessions(self, uuid: str) -> list[dict[str, Any]]:
         """List only this node's detached terminals, never the unfiltered admin list."""
@@ -205,15 +244,16 @@ class KomariClient:
         return sessions
 
     def terminate_recoverable_terminal_session(self, request_id: str) -> bool:
-        """End one explicit session. An empty acknowledgement means it is no longer available."""
+        """Return whether one selected session was ended, or raise on an unconfirmed outcome."""
         if not _valid_recovery_key(request_id):
             raise KomariError("请选择一个有效的终端会话")
-        result = self._recovery_rpc("admin:terminateTerminalSessions", {"request_id": request_id}, "终止可恢复终端")
+        result = self._recovery_rpc("admin:terminateTerminalSessions", {"request_id": request_id},
+                                    "终止可恢复终端", mutating=True)
         terminated = result.get("terminated") if isinstance(result, dict) else None
         if terminated == []:
             return False
         if terminated != [request_id]:
-            raise KomariError("终止终端的响应与所选会话不匹配")
+            raise KomariRecoveryOutcomeUnknown("终止结果不明：面板回执与所选会话不匹配；请刷新列表核对。")
         return True
 
     def get_nodes(self) -> dict[str, Any]:
@@ -226,8 +266,7 @@ class KomariClient:
 
     def connect_terminal(self, uuid: str, two_fa_code: str = "", timeout: float = 20,
                          request_id: str = "", *, client_id: str = ""):
-        url = self.terminal_ws_url(uuid, two_fa_code, request_id, client_id=client_id)
-        referer = f"{self.base_url}/terminal?uuid={quote(uuid)}"
+        url, origin, referer = self._terminal_routes(uuid, two_fa_code, request_id, client_id)
         headers = [
             f"User-Agent: {self.config.user_agent}",
             "Cache-Control: no-cache",
@@ -241,18 +280,39 @@ class KomariClient:
             timeout=timeout,
             header=headers,
             cookie=cookie or None,
-            origin=self.config.origin,
+            origin=origin,
             sslopt={"cert_reqs": ssl.CERT_REQUIRED},
             enable_multithread=True,
+            redirect_limit=0,
         )
-        ws.settimeout(None)
-        return ws
+        ready = False
+        try:
+            # Some websocket-client versions return a socket with an unhandled
+            # redirect instead of raising when the redirect limit is zero.
+            if ws.getstatus() != HTTPStatus.SWITCHING_PROTOCOLS:
+                raise KomariError("面板未完成 WebSocket 升级；请检查配置的面板地址或反向代理。")
+            ws.settimeout(None)
+            ready = True
+            return ws
+        finally:
+            if not ready:
+                # Close immediately, without trying to send WebSocket frames
+                # on a socket that may not have completed the upgrade.
+                with suppress(OSError):
+                    ws.shutdown()
 
     def terminal_ws_url(self, uuid: str, two_fa_code: str = "", request_id: str = "",
                         *, client_id: str = "") -> str:
-        parsed = urlparse(self.base_url)
+        return self._terminal_routes(uuid, two_fa_code, request_id, client_id)[0]
+
+    def _terminal_routes(self, uuid: str, two_fa_code: str, request_id: str,
+                         client_id: str) -> tuple[str, str, str]:
+        if uuid in {"", ".", ".."}:
+            raise KomariError("请选择有效的节点。")
+        base_url = terminal_panel_base_url(self.base_url)
+        parsed = urlsplit(base_url)
         ws_scheme = "wss" if parsed.scheme == "https" else "ws"
-        path = f"/api/admin/client/{quote(uuid)}/terminal"
+        path = f"{parsed.path}/api/admin/client/{quote(uuid, safe='')}/terminal"
         # 带 request_id 时面板会把连接重挂到既有会话，且不再要求新的 2FA 验证码。
         query: dict[str, str] = {}
         if two_fa_code.strip() and not request_id.strip():
@@ -261,17 +321,21 @@ class KomariClient:
             query["request_id"] = request_id.strip()
         if client_id.strip():
             query["client_id"] = client_id.strip()
-        suffix = "?" + urlencode(query) if query else ""
-        return f"{ws_scheme}://{parsed.netloc}{path}{suffix}"
+        url = urlunsplit((ws_scheme, parsed.netloc, path, urlencode(query), ""))
+        origin = f"{parsed.scheme}://{parsed.netloc}"
+        referer = f"{base_url}/terminal?{urlencode({'uuid': uuid})}"
+        return url, origin, referer
 
     def _http_headers(self, referer: str | None = None) -> dict[str, str]:
+        referer_url = referer or urljoin(self.base_url + "/", "admin")
         headers = {
             "Accept": "*/*",
             "Accept-Language": f"{self.config.language},zh;q=0.9,en;q=0.6",
             "Cache-Control": "no-cache",
             "Pragma": "no-cache",
             "DNT": "1",
-            "Referer": referer or f"{self.base_url}/admin",
+            # Requests prepares the endpoint URL, but does not quote Referer.
+            "Referer": requests.Request("GET", referer_url).prepare().url,
         }
         cookie = self.config.cookie_header()
         if cookie:
@@ -284,7 +348,7 @@ class KomariClient:
             return None
         try:
             return response.json()
-        except json.JSONDecodeError as exc:
+        except requests.exceptions.JSONDecodeError as exc:
             raise KomariResponseError(path, response.status_code,
                                       response.headers.get("Content-Type", "")) from exc
 

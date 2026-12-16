@@ -4,6 +4,7 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
+from uuid import uuid4
 
 from websocket import ABNF
 
@@ -130,7 +131,8 @@ class BridgeReplayTests(unittest.TestCase):
     """Use the production receivers synchronously; sockets and SSH channels are mocks."""
 
     def make_bridge(self, mode):
-        config = AgentConfig(base_url="https://panel.invalid")
+        # These independent replays intentionally use the same wire request ID.
+        config = AgentConfig(base_url=f"https://panel.invalid/{uuid4().hex}")
         socket = Mock()
         if mode == "mcp":
             bridge = TerminalSession(Mock(), {"uuid": "test-node"}, config, "", "test", 1, 120, 36)

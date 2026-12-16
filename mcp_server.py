@@ -523,6 +523,7 @@ class McpRuntime:
         self.log = OperationLog(log_directory)
         options = {"client_factory": client_factory} if client_factory else {}
         self.manager = TerminalManager(config, self.log, **options)
+        self.manager.set_accepting_connections(False)
         self.http = MCPHttpServer(self)
         self.assist: SharedSSHServer | None = None
         self._lock = threading.RLock()
@@ -534,8 +535,9 @@ class McpRuntime:
         self._wait_slots = threading.BoundedSemaphore(16)
 
     def update_config(self, config: AgentConfig) -> None:
-        self.config = replace(config)
-        self.manager.config = replace(config)
+        with self._lock:
+            self.config = replace(config)
+            self.manager.update_config(self.config)
 
     def start(self, config: AgentConfig) -> None:
         with self._lock:
@@ -543,11 +545,11 @@ class McpRuntime:
                 raise TerminalError("程序正在退出。")
             self.update_config(config)
             self.http.start(config)
-            self.manager.accepting_connections = True
+            self.manager.set_accepting_connections(True)
 
     def stop(self) -> None:
         with self._lock:
-            self.manager.accepting_connections = False
+            self.manager.set_accepting_connections(False)
             self.stop_assist()
             self.manager.disconnect_all()
             self.http.stop()

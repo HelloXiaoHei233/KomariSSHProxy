@@ -2,16 +2,43 @@
 from __future__ import annotations
 
 import json
+import ssl
 import time
 from uuid import uuid4
 
-from websocket import ABNF
+from websocket import (
+    ABNF, WebSocketAddressException, WebSocketConnectionClosedException,
+    WebSocketProxyException, WebSocketTimeoutException,
+)
 
 
 WAITING_MESSAGE = "等待被控端连接 waiting for agent...\n".encode("utf-8")
 LEGACY_EXPIRED = "Terminal session expired\n终端会话已过期\n".encode("utf-8")
 RETENTION_SECONDS = 300
 HEARTBEAT_SAMPLE_TTL = 30
+HEARTBEAT_INTERVAL = 10
+MAX_PENDING_HEARTBEATS = 8
+
+
+def reconnect_failure(exc: Exception) -> str | None:
+    """A safe, terminal diagnostic, or None for a potentially transient failure."""
+    status = getattr(exc, "status_code", None)
+    if isinstance(status, int):
+        if status in {408, 425, 429} or 500 <= status <= 599:
+            return None
+        if status in {401, 403}:
+            return "面板拒绝了重连请求，请检查登录状态和权限。"
+        if status == 409:
+            return "原终端已被其他窗口占用，无法重连。"
+        if status == 404:
+            return "找不到原终端或终端接口，无法重连。"
+        return f"面板拒绝了终端握手（HTTP {status}），无法重连。"
+    if isinstance(exc, ssl.SSLCertVerificationError):
+        return "面板 TLS 证书验证失败，无法重连。"
+    if isinstance(exc, (OSError, WebSocketAddressException, WebSocketConnectionClosedException,
+                        WebSocketProxyException, WebSocketTimeoutException)):
+        return None
+    return f"终端重连失败（{type(exc).__name__}）。"
 
 
 class TerminalProtocol:
@@ -29,17 +56,25 @@ class TerminalProtocol:
         self._deadline = time.monotonic() + RETENTION_SECONDS
 
     def _reset_heartbeat(self) -> None:
-        self._pending_heartbeat: tuple[str, float] | None = None
+        self._pending_heartbeats: dict[str, float] = {}
         self._heartbeat_sample: tuple[float, float] | None = None
+        self._last_sample_probe_at = float("-inf")
 
     def heartbeat(self, timestamp: str = "", *, now: float | None = None) -> dict[str, str]:
         payload = {"type": "heartbeat"}
         if timestamp:
             payload["timestamp"] = timestamp
         if self.modern and not self.waiting:
+            at = time.monotonic() if now is None else now
+            self._pending_heartbeats = {
+                identity: sent for identity, sent in self._pending_heartbeats.items()
+                if 0 <= at - sent <= HEARTBEAT_SAMPLE_TTL
+            }
+            if len(self._pending_heartbeats) >= MAX_PENDING_HEARTBEATS:
+                self._pending_heartbeats.pop(next(iter(self._pending_heartbeats)))
             identity = uuid4().hex
             payload["id"] = identity
-            self._pending_heartbeat = (identity, time.monotonic() if now is None else now)
+            self._pending_heartbeats[identity] = at
         return payload
 
     def heartbeat_rtt_ms(self, *, now: float | None = None) -> float | None:
@@ -50,21 +85,28 @@ class TerminalProtocol:
         return rtt if 0 <= elapsed <= HEARTBEAT_SAMPLE_TTL else None
 
     def _acknowledge_heartbeat(self, identity: object) -> bool:
-        pending = self._pending_heartbeat
-        if not isinstance(identity, str) or pending is None or self.waiting or identity != pending[0]:
+        if not isinstance(identity, str) or self.waiting:
             return False
-        self._pending_heartbeat = None
+        sent = self._pending_heartbeats.pop(identity, None)
+        if sent is None:
+            return False
         now = time.monotonic()
-        elapsed = now - pending[1]
+        elapsed = now - sent
         if not 0 <= elapsed <= HEARTBEAT_SAMPLE_TTL:
             return False
-        self._heartbeat_sample = (now, round(elapsed * 1000, 1))
+        if sent >= self._last_sample_probe_at:
+            self._last_sample_probe_at = sent
+            self._heartbeat_sample = (now, round(elapsed * 1000, 1))
         return True
 
     @property
     def stop_type(self) -> str:
         # 1.6.2 also accepts legacy "close" before the first capability frame.
         return "terminate" if self.modern else "close"
+
+    @property
+    def readiness_deadline(self) -> float | None:
+        return self._deadline if self.waiting else None
 
     def expired(self, now: float | None = None) -> bool:
         return self.waiting and (time.monotonic() if now is None else now) >= self._deadline

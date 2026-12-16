@@ -9,8 +9,9 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PyQt6 import QtCore, QtWidgets
 
 from config import AgentConfig
-from mcp_ui import RecoverableSessionsDialog, terminal_tile_rects
-from terminal_sessions import TerminalRecoveryAuthError, TerminalRecoveryUnsupported
+from mcp_ui import McpPage, RecoverableSessionsDialog, terminal_tile_rects
+from terminal_sessions import (TerminalRecoveryAuthError, TerminalRecoveryNodeOffline,
+                               TerminalRecoveryOutcomeUnknown, TerminalRecoveryUnsupported)
 
 
 ID = "abcdef01should-never-be-rendered"
@@ -18,6 +19,9 @@ OTHER_ID = "abcdefghother-disconnected-session"
 
 
 class FakePage(QtWidgets.QWidget):
+    watch_recovery = McpPage.watch_recovery
+    on_session_changed = McpPage.on_session_changed
+
     def __init__(self):
         super().__init__()
         self._closed = False
@@ -27,15 +31,21 @@ class FakePage(QtWidgets.QWidget):
         self.servers.addItem("乙", "node-2")
         self.label = QtWidgets.QLineEdit("保留这个备注", self)
         self.notice = QtWidgets.QLabel(self)
+        self.auto_open = QtWidgets.QCheckBox(self)
+        self._recovery_watches = {}
         self._shown = set()
         self.pending = []
         self.open_window = Mock()
+        self.refresh = Mock()
+        self.state = {"connection_id": "local-window-id", "status": "connecting", "resumed_from_panel": True}
         self.runtime = SimpleNamespace(
             http=SimpleNamespace(running=True),
             manager=SimpleNamespace(config=self.config,
+                                    recovery_generation=Mock(return_value=4),
                                     list_recoverable=Mock(return_value=[]),
                                     resume_recoverable=Mock(),
-                                    terminate_recoverable=Mock(return_value=True)),
+                                    terminate_recoverable=Mock(return_value=True),
+                                    get=Mock(return_value=SimpleNamespace(snapshot=self.state.copy))),
         )
 
     def run_task(self, work, done):
@@ -79,17 +89,17 @@ class RecoveryDialogTests(unittest.TestCase):
         self.dialog.refresh_btn.click()
         self.assertFalse(self.dialog.refresh_btn.isEnabled())
         self.page.finish_task()
-        self.assertIn("没有可恢复", self.dialog.status.text())
+        self.assertIn("没有可恢复", self.dialog.list_status.text())
         self.manager.list_recoverable.side_effect = TerminalRecoveryAuthError(ID)
         self.dialog.refresh_btn.click()
         self.page.finish_task()
-        self.assertIn("没有权限", self.dialog.status.text())
-        self.assertNotIn(ID, self.dialog.status.text())
+        self.assertIn("没有权限", self.dialog.list_status.text())
+        self.assertNotIn(ID, self.dialog.list_status.text())
         self.assertTrue(self.dialog.refresh_btn.isEnabled())
         self.manager.list_recoverable.side_effect = TerminalRecoveryUnsupported()
         self.dialog.refresh_btn.click()
         self.page.finish_task()
-        self.assertIn("不支持", self.dialog.status.text())
+        self.assertIn("不支持", self.dialog.list_status.text())
         self.assertFalse(self.dialog.resume_btn.isEnabled())
 
     def test_resume_existing_window_and_refresh_uses_original_target(self):
@@ -108,7 +118,7 @@ class RecoveryDialogTests(unittest.TestCase):
         self.assertFalse(self.dialog.terminate_btn.isEnabled())
         self.page.finish_task()
         self.manager.resume_recoverable.assert_called_once_with(
-            "node-1", ID, label="保留这个备注", actor="gui",
+            "node-1", ID, label="保留这个备注", actor="gui", expected_epoch=4,
         )
         self.page.open_window.assert_called_once_with("local-window-id")
         self.assertIn("等待原终端", self.page.notice.text())
@@ -117,6 +127,22 @@ class RecoveryDialogTests(unittest.TestCase):
         self.assertEqual(self.manager.list_recoverable.call_count, 2)
         self.assertEqual(table.rowCount(), 0)
         self.assertIn("等待原终端", self.dialog.status.text())
+
+    def test_terminal_end_during_list_refresh_is_not_overwritten(self):
+        self.populate()
+        self.manager.resume_recoverable.return_value = {"connection": self.page.state.copy()}
+        self.dialog.resume_btn.click()
+        self.page.finish_task()
+        self.assertIn("等待原终端", self.dialog.status.text())
+        self.page.state.update(status="disconnected", close_reason="recoverable_unavailable")
+        # A previously queued signal can carry a stale connecting snapshot.
+        self.page.on_session_changed(self.manager.resume_recoverable.return_value["connection"])
+        self.assertIn("未新建终端", self.page.notice.text())
+        self.manager.list_recoverable.return_value = []
+        self.page.finish_task()
+        self.assertIn("未新建终端", self.dialog.status.text())
+        self.assertIn("没有可恢复", self.dialog.list_status.text())
+        self.assertFalse(self.page._recovery_watches)
 
     def test_terminate_only_after_single_confirmation_and_refresh(self):
         self.populate()
@@ -129,9 +155,38 @@ class RecoveryDialogTests(unittest.TestCase):
         with patch.object(self.dialog, "_confirm_termination", return_value=True):
             self.dialog.terminate_btn.click()
         self.page.finish_task()
-        self.manager.terminate_recoverable.assert_called_once_with("node-1", ID, actor="gui")
+        self.manager.terminate_recoverable.assert_called_once_with("node-1", ID, actor="gui", expected_epoch=4)
         self.page.finish_task()
         self.assertIn("未终止任何", self.dialog.status.text())
+        self.assertNotIn(ID, self.dialog.status.text())
+
+    def test_uncertain_termination_is_not_retried_and_clears_selection(self):
+        self.populate()
+        self.manager.terminate_recoverable.side_effect = TerminalRecoveryOutcomeUnknown(ID)
+        with patch.object(self.dialog, "_confirm_termination", return_value=True):
+            self.dialog.terminate_btn.click()
+        self.page.finish_task()
+        self.manager.terminate_recoverable.assert_called_once_with("node-1", ID, actor="gui", expected_epoch=4)
+        self.assertFalse(self.page.pending)
+        self.assertFalse(self.dialog.terminate_btn.isEnabled())
+        self.assertIn("结果不明", self.dialog.status.text())
+        self.assertNotIn(ID, self.dialog.status.text())
+
+    def test_offline_resume_points_to_server_refresh_without_retries_or_fallback(self):
+        self.populate()
+        self.manager.resume_recoverable.side_effect = TerminalRecoveryNodeOffline(ID)
+        self.dialog.resume_btn.click()
+        self.page.finish_task()
+        self.manager.resume_recoverable.assert_called_once_with(
+            "node-1", ID, label="保留这个备注", actor="gui", expected_epoch=4,
+        )
+        self.manager.list_recoverable.assert_called_once_with("node-1", expected_epoch=4)
+        self.page.open_window.assert_not_called()
+        self.assertFalse(self.page.pending)
+        self.assertEqual(self.dialog._selection(), ID)
+        self.assertIn("刷新服务器", self.dialog.status.text())
+        self.assertIn("等节点上线", self.page.notice.text())
+        self.assertNotIn("刷新列表", self.dialog.status.text())
         self.assertNotIn(ID, self.dialog.status.text())
 
     def test_switch_during_confirmation_aborts_action(self):
@@ -149,7 +204,7 @@ class RecoveryDialogTests(unittest.TestCase):
         self.dialog.refresh_btn.click()
         self.page.servers.setCurrentIndex(1)
         self.page.finish_task()
-        self.manager.list_recoverable.assert_called_once_with("node-1")
+        self.manager.list_recoverable.assert_called_once_with("node-1", expected_epoch=4)
         self.assertEqual(self.dialog.sessions.rowCount(), 0)
         self.assertFalse(self.dialog.terminate_btn.isEnabled())
 
@@ -162,16 +217,45 @@ class RecoveryDialogTests(unittest.TestCase):
         self.manager.resume_recoverable.assert_not_called()
         self.assertIn("没有权限", self.dialog.status.text())
 
-    def test_closed_dialog_does_not_open_window_after_pending_resume(self):
+    def test_pre_dispatch_termination_refused_after_service_restart(self):
+        self.populate()
+        with patch.object(self.dialog, "_confirm_termination", return_value=True):
+            self.dialog.terminate_btn.click()
+        self.assertEqual(len(self.page.pending), 1)
+        self.manager.recovery_generation.return_value += 2
+        self.page.finish_task()
+        self.manager.terminate_recoverable.assert_not_called()
+        self.assertIn("服务状态已改变", self.page.notice.text())
+
+    def test_closed_dialog_reports_ready_without_opening_a_window(self):
         self.populate()
         self.manager.resume_recoverable.return_value = {
             "connection": {"connection_id": "local-window-id", "status": "connecting"},
         }
+        self.page.auto_open.setChecked(True)
         self.dialog.resume_btn.click()
         self.dialog.reject()
         self.page.finish_task()
         self.page.open_window.assert_not_called()
         self.assertFalse(self.page.pending)
+        self.assertIn("等待原终端", self.page.notice.text())
+        self.page.state.update(status="connected")
+        self.page.on_session_changed(self.page.state.copy())
+        self.page.open_window.assert_not_called()
+        self.assertIn("已恢复原终端", self.page.notice.text())
+        self.assertFalse(self.page._recovery_watches)
+
+    def test_account_change_hides_pending_result(self):
+        self.populate()
+        self.manager.resume_recoverable.return_value = {"connection": self.page.state.copy()}
+        self.dialog.resume_btn.click()
+        self.page.finish_task()
+        self.page.notice.clear()
+        self.page.config = AgentConfig(base_url="https://different-panel.example")
+        self.page.state.update(status="connected")
+        self.page.on_session_changed(self.page.state.copy())
+        self.assertFalse(self.page.notice.text())
+        self.assertFalse(self.page._recovery_watches)
 
 
 class WindowLayoutTests(unittest.TestCase):

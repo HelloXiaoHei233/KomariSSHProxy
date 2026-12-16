@@ -128,6 +128,8 @@ class LoopbackContractTests(unittest.TestCase):
             eventually(lambda: session.status == "connected")
             # Heartbeat can round to 0 ms on a loopback, so check presence, not truthiness.
             eventually(lambda: session.snapshot()["heartbeat_rtt_ms"] is not None)
+            self.assertEqual([frame["type"] for frame in fixture.control_frames], ["heartbeat"])
+            session.resize(101, 31, actor="test")
             session.send(b"fixture", actor="test")
             eventually(lambda: bytes(session.output.data) == b"binary reply:fixture")
             self.assertEqual(session.bytes_received, len(b"binary reply:fixture"))
@@ -145,7 +147,7 @@ class LoopbackContractTests(unittest.TestCase):
         self.assertTrue(query["client_id"][0])
         self.assertNotIn("2fa_code", query)
         self.assertIn(COOKIE, cookie)
-        self.assertEqual([frame["type"] for frame in fixture.control_frames], ["resize", "heartbeat", "terminate"])
+        self.assertEqual([frame["type"] for frame in fixture.control_frames], ["heartbeat", "resize", "terminate"])
         self.assertNotIn(SESSION, log.export_text())
 
 

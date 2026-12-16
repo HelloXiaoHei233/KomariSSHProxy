@@ -251,7 +251,8 @@ class SharedSSHServer:
                             break
                     details["cols"], details["rows"] = last_size
                 if session.status != "connected":
-                    if channel.closed or detached.wait(0.2):
+                    eof = channel.eof_received and not channel.recv_ready()
+                    if channel.closed or eof or detached.wait(0.2):
                         break
                     continue
                 if not pending:

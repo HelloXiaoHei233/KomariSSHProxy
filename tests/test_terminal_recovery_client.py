@@ -1,11 +1,17 @@
 import json
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+from urllib.parse import parse_qs, urlsplit
 
 import requests
+import websocket
 
 from config import AgentConfig
-from komari_client import KomariClient, KomariError, KomariRecoveryAuthError, KomariUnsupportedError
+from komari_client import (
+    KomariClient, KomariError, KomariRecoveryAuthError, KomariRecoveryOutcomeUnknown,
+    KomariUnsupportedError,
+)
 
 
 LIST = "admin:listRecoverableTerminalSessions"
@@ -87,7 +93,7 @@ class RecoveryClientTests(unittest.TestCase):
                        {"terminated": ["other"]}, {"terminated": [RID, "other"]}):
             with self.subTest(result=result):
                 self.respond({**ENVELOPE, "result": result})
-                self.assert_failure(terminate=True)
+                self.assert_failure(KomariRecoveryOutcomeUnknown, terminate=True)
 
     def test_only_correlated_method_not_found_signals_unsupported(self):
         self.respond({**ENVELOPE, "error": MISSING})
@@ -120,13 +126,138 @@ class RecoveryClientTests(unittest.TestCase):
         self.assert_failure()
         self.request.reset_mock()
         self.request.side_effect = requests.Timeout("timeout " + RID)
+        self.assert_failure(KomariRecoveryOutcomeUnknown, terminate=True)
+
+    def test_termination_rejections_are_distinct_from_unknown_outcomes(self):
+        for status in (307, 400, 404):
+            with self.subTest(status=status):
+                self.respond(b"<html>not dispatched</html>", status)
+                self.assert_failure(terminate=True)
+        self.respond({**ENVELOPE, "error": {"code": -32602, "message": RID}})
         self.assert_failure(terminate=True)
+        self.request.reset_mock()
+        self.request.side_effect = requests.exceptions.ConnectTimeout("timeout " + RID)
+        self.assert_failure(terminate=True)
+
+    def test_uncertain_termination_is_never_retried_or_reported_as_stale(self):
+        for status in (202, 204, 408, 500, 502, 504):
+            with self.subTest(status=status):
+                self.respond(b"", status)
+                self.assert_failure(KomariRecoveryOutcomeUnknown, terminate=True)
+        for payload in (b"<html>invalid</html>", b"", {"result": {"terminated": [RID]}},
+                        {**ENVELOPE, "id": 2, "result": {"terminated": [RID]}},
+                        {**ENVELOPE, "error": {"code": -32603, "message": RID}},
+                        {**ENVELOPE, "error": MISSING}):
+            with self.subTest(payload=payload):
+                self.respond(payload)
+                self.assert_failure(KomariRecoveryOutcomeUnknown, terminate=True)
+        for failure in (requests.exceptions.ReadTimeout, requests.exceptions.ConnectionError):
+            with self.subTest(failure=failure):
+                self.request.reset_mock()
+                self.request.side_effect = failure(RID)
+                self.assert_failure(KomariRecoveryOutcomeUnknown, terminate=True)
 
     def test_generic_rpc_keeps_legacy_error_contract(self):
         self.respond({**ENVELOPE, "error": MISSING})
         with self.assertRaisesRegex(KomariError, "^method not found$") as caught:
             self.client.rpc_call("common:getNodes")
         self.assertIs(type(caught.exception), KomariError)
+
+
+class TerminalWebSocketTests(unittest.TestCase):
+    def setUp(self):
+        self.client = KomariClient(AgentConfig(base_url="https://panel.invalid/komari%20test/",
+                                               session_token="test-cookie"))
+        self.addCleanup(self.client.session.close)
+
+    def test_preserves_panel_prefix_and_encodes_node_as_single_segment(self):
+        uuid = "node/part?#%"
+        with patch("komari_client.websocket.create_connection") as connect:
+            connect.return_value.getstatus.return_value = 101
+            ws = self.client.connect_terminal(uuid, "123456", request_id=RID, client_id="local+1")
+        (url,), options = connect.call_args
+        endpoint = urlsplit(url)
+        self.assertEqual((endpoint.scheme, endpoint.netloc), ("wss", "panel.invalid"))
+        self.assertEqual(endpoint.path, "/komari%20test/api/admin/client/node%2Fpart%3F%23%25/terminal")
+        self.assertEqual(parse_qs(endpoint.query), {"request_id": [RID], "client_id": ["local+1"]})
+        self.assertEqual(options["origin"], "https://panel.invalid")
+        self.assertIn("session_token=test-cookie", options["cookie"])
+        self.assertEqual(options["redirect_limit"], 0)
+        ws.settimeout.assert_called_once_with(None)
+        ws.shutdown.assert_not_called()
+
+    def test_http_and_websocket_agree_on_quoted_paths_origin_and_referers(self):
+        examples = (
+            ("https://面板.invalid:8443/黑 猫/pre%20quoted/%2fliteral//nested/",
+             "https", "wss", "xn--msvw97h.invalid:8443",
+             "/%E9%BB%91%20%E7%8C%AB/pre%20quoted/%2Fliteral/nested"),
+            ("http://panel.invalid:8080/", "http", "ws", "panel.invalid:8080", ""),
+        )
+        for base_url, http, ws, authority, prefix in examples:
+            with self.subTest(base_url=base_url):
+                client = KomariClient(AgentConfig(base_url=base_url, session_token="test-cookie"))
+                self.addCleanup(client.session.close)
+                response = requests.Response()
+                response.status_code = 200
+                response._content = json.dumps({**ENVELOPE, "result": []}).encode()
+                response._content_consumed = True
+                with patch.object(client.session, "send", return_value=response) as send:
+                    self.assertEqual(client.list_recoverable_terminal_sessions(NODE), [])
+                http_request = send.call_args.args[0]
+                self.assertEqual(http_request.url, f"{http}://{authority}{prefix}/api/rpc2")
+                self.assertEqual(http_request.headers["Referer"], f"{http}://{authority}{prefix}/admin")
+                with patch("komari_client.websocket.create_connection") as connect:
+                    connect.return_value.getstatus.return_value = 101
+                    client.connect_terminal(NODE)
+                (url,), options = connect.call_args
+                self.assertEqual(url, f"{ws}://{authority}{prefix}/api/admin/client/{NODE}/terminal")
+                self.assertEqual(options["origin"], f"{http}://{authority}")
+                referrer = next(header for header in options["header"] if header.startswith("Referer: "))
+                self.assertEqual(referrer, f"Referer: {http}://{authority}{prefix}/terminal?uuid={NODE}")
+                self.assertNotIn("test-cookie", url + referrer + http_request.headers["Referer"])
+
+    def test_invalid_or_unconfigured_terminal_base_never_opens_socket(self):
+        for base_url in ("", "https://user:dummy-password@panel.invalid/",
+                         "https://panel.invalid:abc/", "https://panel.invalid/?secret-query"):
+            with self.subTest(base_url=base_url):
+                client = KomariClient(AgentConfig(base_url=base_url))
+                self.addCleanup(client.session.close)
+                with patch("komari_client.websocket.create_connection") as connect:
+                    with self.assertRaises(KomariError) as caught:
+                        client.connect_terminal(NODE)
+                connect.assert_not_called()
+                self.assertNotIn("dummy-password", str(caught.exception))
+                self.assertNotIn("secret-query", str(caught.exception))
+
+    def test_redirect_is_not_followed_using_installed_websocket_client(self):
+        socket = Mock(_closed=False)
+        fake_handshake = SimpleNamespace(status=307, headers={"location": "wss://other.invalid/"})
+        with (patch("websocket._core.connect", return_value=(socket, ("panel.invalid", 443, "/"))) as connect,
+              patch("websocket._core.handshake", return_value=fake_handshake)):
+            with self.assertRaises((KomariError, websocket.WebSocketException)):
+                self.client.connect_terminal(NODE)
+        connect.assert_called_once()
+        self.assertEqual(urlsplit(connect.call_args.args[0]).hostname, "panel.invalid")
+        socket.close.assert_called_once()
+
+    def test_rejects_non_upgrade_returned_by_the_client_library(self):
+        with patch("komari_client.websocket.create_connection") as connect:
+            ws = connect.return_value
+            ws.getstatus.return_value = 307
+            with self.assertRaises(KomariError):
+                self.client.connect_terminal(NODE)
+        ws.shutdown.assert_called_once()
+        ws.settimeout.assert_not_called()
+
+    def test_closes_partially_set_up_socket_without_masking_original_error(self):
+        with patch("komari_client.websocket.create_connection") as connect:
+            ws = connect.return_value
+            ws.getstatus.return_value = 101
+            ws.settimeout.side_effect = OSError("setup failure")
+            ws.shutdown.side_effect = OSError("shutdown failure")
+            with self.assertRaisesRegex(OSError, "setup failure"):
+                self.client.connect_terminal(NODE)
+        ws.shutdown.assert_called_once()
 
 
 if __name__ == "__main__":
