@@ -13,7 +13,7 @@ from uuid import uuid4
 import paramiko
 
 from sftp_backend import sftp_subsystem_args
-from terminal_sessions import ACTIVE_STATES, TerminalError, TerminalManager, utc_now
+from terminal_sessions import ACTIVE_STATES, TerminalError, TerminalManager, TerminalNotReady, utc_now
 
 
 def close_quietly(resource) -> None:
@@ -240,23 +240,38 @@ class SharedSSHServer:
             sender = threading.Thread(target=output_loop, name="mcp-assist-output", daemon=True)
             sender.start()
             last_size = None
+            pending = b""
             while not self.stopping.is_set() and not detached.is_set() and session.status in ACTIVE_STATES:
                 if interface.size != last_size:
                     last_size = interface.size
-                    session.resize(*last_size, actor=actor)
+                    try:
+                        session.resize(*last_size, actor=actor)
+                    except TerminalError:
+                        if session.status not in ACTIVE_STATES:
+                            break
                     details["cols"], details["rows"] = last_size
-                try:
-                    raw = channel.recv(8192)
-                except socket.timeout:
+                if session.status != "connected":
+                    eof = channel.eof_received and not channel.recv_ready()
+                    if channel.closed or eof or detached.wait(0.2):
+                        break
                     continue
-                if not raw:
-                    break
+                if not pending:
+                    try:
+                        pending = channel.recv(8192)
+                    except socket.timeout:
+                        continue
+                    if not pending:
+                        break
                 try:
-                    session.send(raw, actor=actor)
+                    session.send(pending, actor=actor)
+                except TerminalNotReady:
+                    continue  # Nothing was written; keep this one chunk until ready.
                 except TerminalError:
-                    continue  # 重连中暂不可发送；连接恢复后输入继续。
-                details["bytes_sent"] += len(raw)
+                    pending = b""  # A failed write may have arrived; do not replay it.
+                    continue
+                details["bytes_sent"] += len(pending)
                 details["last_input_at"] = utc_now()
+                pending = b""
         except Exception as exc:
             if not self.stopping.is_set():
                 self.manager.log.add("assist_client_closed", actor=actor,

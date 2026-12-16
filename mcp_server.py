@@ -50,7 +50,7 @@ read.mode=all/new/tail_bytes/tail_lines，分别返回全部保留、本次输�
 协助 SSH 只监听本机，由用户在界面启用；退出 SSH 连接仅退出协助，输入 exit/Ctrl+D 可能关闭共享 shell。
 远端开启 ECHO 时才能看到输入回显；程序关闭 ECHO 时不会额外回显密码或按键。
 任务结束请 disconnect_terminal。关闭 MCP 会断开所有 MCP 终端及协助 SSH。
-reconnecting 表示连接断开，正在自动重连；请保留 connection_id 并等待恢复，不要新建窗口或重复发送输入。
+connecting 表示等待面板终端就绪；reconnecting 表示已连接的终端正在恢复。请保留 connection_id，待 connected 再输入；不要新建窗口或重复发送输入。
 超过粘性时限或远端会话已结束时才终止连接。发送失败的输入不会自动重放，恢复后先检查输出。
 file_operation 使用 SSH SFTP 共用的面板原生文件接口，无需先打开终端。支持列目录、读文件、上传下载、重命名、权限和属主。
 local_path 指 MCP 服务所在电脑的路径。upload 遇到同名文件失败，不支持上传替换或合成替换流程。
@@ -523,6 +523,7 @@ class McpRuntime:
         self.log = OperationLog(log_directory)
         options = {"client_factory": client_factory} if client_factory else {}
         self.manager = TerminalManager(config, self.log, **options)
+        self.manager.set_accepting_connections(False)
         self.http = MCPHttpServer(self)
         self.assist: SharedSSHServer | None = None
         self._lock = threading.RLock()
@@ -534,8 +535,9 @@ class McpRuntime:
         self._wait_slots = threading.BoundedSemaphore(16)
 
     def update_config(self, config: AgentConfig) -> None:
-        self.config = replace(config)
-        self.manager.config = replace(config)
+        with self._lock:
+            self.config = replace(config)
+            self.manager.update_config(self.config)
 
     def start(self, config: AgentConfig) -> None:
         with self._lock:
@@ -543,11 +545,11 @@ class McpRuntime:
                 raise TerminalError("程序正在退出。")
             self.update_config(config)
             self.http.start(config)
-            self.manager.accepting_connections = True
+            self.manager.set_accepting_connections(True)
 
     def stop(self) -> None:
         with self._lock:
-            self.manager.accepting_connections = False
+            self.manager.set_accepting_connections(False)
             self.stop_assist()
             self.manager.disconnect_all()
             self.http.stop()

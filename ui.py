@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass, replace
+from hashlib import sha256
 import threading
 from datetime import datetime
 import os
@@ -11,6 +12,7 @@ import tempfile
 from typing import Any, Callable
 
 from PyQt6 import QtCore, QtGui, QtWidgets
+from requests import RequestException
 
 from config import APP_DISPLAY_NAME, AgentConfig, CONFIG_PATH
 from komari_client import KomariClient, KomariError, normalize_latest_status
@@ -81,9 +83,9 @@ class AppSignals(QtCore.QObject):
     oauth_failed = QtCore.pyqtSignal(str, int)
     oauth_link_ready = QtCore.pyqtSignal(object, int)
     oauth_link_failed = QtCore.pyqtSignal(str, int)
-    clients_loaded = QtCore.pyqtSignal(object, object)
-    clients_failed = QtCore.pyqtSignal(str)
-    status_loaded = QtCore.pyqtSignal(object)
+    clients_loaded = QtCore.pyqtSignal(object, object, object)
+    clients_failed = QtCore.pyqtSignal(object, str)
+    status_loaded = QtCore.pyqtSignal(object, object)
     ssh_log = QtCore.pyqtSignal(str, str)
     ssh_state = QtCore.pyqtSignal(str, str, bool)
 
@@ -95,6 +97,17 @@ class ProxyRuntime:
     config: AgentConfig
     running: bool = False
     state_text: str = "启动中"
+
+
+@dataclass(frozen=True)
+class PanelRefresh:
+    sequence: int
+    identity: bytes
+
+    @staticmethod
+    def binding(config: AgentConfig) -> bytes:
+        # Don't carry credentials in queued Qt notifications.
+        return sha256(f"{config.base_url}\0{config.cookie_header()}".encode("utf-8")).digest()
 
 
 class ProxyLogStore:
@@ -589,6 +602,7 @@ class ProxyPage(QtWidgets.QWidget):
         self.back_btn.clicked.connect(self.back_requested.emit)
         self.title = QtWidgets.QLabel("SSH 反代")
         self.title.setObjectName("PageTitle")
+        self.title.setTextFormat(QtCore.Qt.TextFormat.PlainText)
         self.state_label = ClickableLabel("未启动")
         self.state_label.setObjectName("StatusPill")
         self.state_label.clicked.connect(self.runtime_list_requested.emit)
@@ -599,6 +613,11 @@ class ProxyPage(QtWidgets.QWidget):
         self.traffic_label = QtWidgets.QLabel("-")
         self.detail_label = QtWidgets.QLabel("-")
         self.detail_label.setObjectName("Muted")
+        self.node_telemetry_label = QtWidgets.QLabel()
+        self.node_telemetry_label.setObjectName("Muted")
+        self.node_telemetry_label.setTextFormat(QtCore.Qt.TextFormat.PlainText)
+        self.node_telemetry_label.setWordWrap(True)
+        self.node_telemetry_label.hide()
 
         self.log_view = AppPlainTextEdit()
         self.log_view.setReadOnly(True)
@@ -675,6 +694,7 @@ class ProxyPage(QtWidgets.QWidget):
         traffic_layout.addWidget(self.traffic_label)
         traffic_layout.addWidget(self.detail_label)
         metrics.addWidget(traffic_card, 0, 3)
+        metrics.addWidget(self.node_telemetry_label, 1, 0, 1, 4)
 
         log_card = card_frame()
         log_layout = QtWidgets.QVBoxLayout(log_card)
@@ -753,6 +773,7 @@ class ProxyPage(QtWidgets.QWidget):
     def set_client(self, client: dict[str, Any], config: AgentConfig) -> None:
         self.client = client
         self.title.setText(str(client.get("name") or client.get("uuid") or "SSH 反代"))
+        self._set_node_telemetry("")
         blockers = [
             QtCore.QSignalBlocker(self.port),
             QtCore.QSignalBlocker(self.username),
@@ -818,6 +839,11 @@ class ProxyPage(QtWidgets.QWidget):
         self.detail_label.setText(
             f"{'在线' if online else '离线'} / 上传 {fmt_bytes(status.get('net_out'))}/s / 下载 {fmt_bytes(status.get('net_in'))}/s"
         )
+        self._set_node_telemetry(node_telemetry_text(status))
+
+    def _set_node_telemetry(self, text: str) -> None:
+        self.node_telemetry_label.setText(text)
+        self.node_telemetry_label.setVisible(bool(text))
 
     def set_proxy_state(self, text: str, current_running: bool, any_running: bool) -> None:
         self._current_proxy_running = current_running
@@ -1028,6 +1054,10 @@ class MainWindow(FramelessWindow):
         self._closed = False
         self._login_busy = False
         self._authenticated = False
+        self._panel_refresh_sequence = 0
+        self._panel_refresh_floor = 0
+        self._clients_refresh_sequence = 0
+        self._status_applied_sequence = 0
         self._checking_history = False
         self._oauth_submission_generation: int | None = None
         self._oauth_request_id = 0
@@ -1143,7 +1173,7 @@ class MainWindow(FramelessWindow):
         self.signals.oauth_link_ready.connect(self.on_oauth_link_ready)
         self.signals.oauth_link_failed.connect(self.on_oauth_link_failed)
         self.signals.clients_loaded.connect(self.on_clients_loaded)
-        self.signals.clients_failed.connect(self.server_page.show_error)
+        self.signals.clients_failed.connect(self.on_clients_failed)
         self.signals.status_loaded.connect(self.on_status_loaded)
         self.signals.ssh_log.connect(self.on_ssh_log)
         self.signals.ssh_state.connect(self.on_ssh_state)
@@ -1313,6 +1343,7 @@ class MainWindow(FramelessWindow):
         self._oauth_starting = None
         self._oauth_submission_generation = None
         self._login_busy = True
+        self._panel_refresh_floor = self._panel_refresh_sequence + 1
         self.oauth_callback.set_busy(True)
         self.credentials_page.set_busy(True, "正在登录...")
         self.server_page.set_loading("正在登录并获取服务器列表...")
@@ -1356,7 +1387,7 @@ class MainWindow(FramelessWindow):
         self._checking_history = False
         self._authenticated = True
         self.oauth_callback.stop()
-        self.config = config
+        config = self._adopt_panel_config(config)
         self.mcp_runtime.update_config(config)
         self.mcp_page.load_config(config)
         self.set_theme_mode(self.config.app_theme, persist=False)
@@ -1365,7 +1396,9 @@ class MainWindow(FramelessWindow):
         self.credentials_page.clear_login_secrets()
         self._sync_oauth_callback()
         self.stack.setCurrentWidget(self.server_page)
-        self.on_clients_loaded(payload["clients"], payload["status"])
+        refresh = self._new_panel_refresh(config)
+        self._panel_refresh_floor = self._clients_refresh_sequence = refresh.sequence
+        self.on_clients_loaded(refresh, payload["clients"], payload["status"])
 
     def on_login_failed(self, message: str) -> None:
         if self._closed:
@@ -1379,32 +1412,82 @@ class MainWindow(FramelessWindow):
         self._sync_oauth_callback()
 
     def refresh_clients(self) -> None:
-        self.server_page.set_loading("正在刷新服务器列表...")
+        self._refresh_panel(include_clients=True)
+
+    def _new_panel_refresh(self, config: AgentConfig) -> PanelRefresh:
+        self._panel_refresh_sequence += 1
+        return PanelRefresh(self._panel_refresh_sequence, PanelRefresh.binding(config))
+
+    def _panel_refresh_is_current(self, refresh: PanelRefresh) -> bool:
+        return (not self._closed and not self._login_busy and self._authenticated
+                and refresh.sequence >= self._panel_refresh_floor
+                and refresh.identity == PanelRefresh.binding(self.config))
+
+    def _refresh_panel(self, *, include_clients: bool) -> None:
+        if self._closed or self._login_busy or not self._authenticated:
+            return
+        config = replace(self.config)
+        refresh = self._new_panel_refresh(config)
+        if include_clients:
+            self._clients_refresh_sequence = refresh.sequence
+            self.server_page.set_loading("正在刷新服务器列表...")
 
         def task() -> None:
             try:
-                client = KomariClient(self.config)
-                clients = client.get_clients()
-                try:
-                    status = normalize_latest_status(client.get_latest_status())
-                except Exception:
-                    status = {}
-                self.signals.clients_loaded.emit(clients, status)
+                client = KomariClient(config)
+                with client.session:
+                    clients = client.get_clients() if include_clients else None
+                    try:
+                        status = normalize_latest_status(client.get_latest_status())
+                    except (KomariError, RequestException):
+                        status = None
+                if self._closed:
+                    return
+                if include_clients:
+                    self.signals.clients_loaded.emit(refresh, clients, status)
+                elif status is not None:
+                    self.signals.status_loaded.emit(refresh, status)
             except Exception as exc:
-                self.signals.clients_failed.emit(f"刷新失败: {exc}")
+                if include_clients and not self._closed:
+                    self.signals.clients_failed.emit(refresh, f"刷新失败: {login_error_message(exc)}")
 
         threading.Thread(target=task, daemon=True).start()
 
-    def on_clients_loaded(self, clients: list[dict[str, Any]], status: dict[str, dict[str, Any]]) -> None:
-        self.status_by_uuid = status
+    def on_clients_failed(self, refresh: PanelRefresh, message: str) -> None:
+        if self._panel_refresh_is_current(refresh) and refresh.sequence == self._clients_refresh_sequence:
+            self.server_page.show_error(message)
+
+    def on_clients_loaded(self, refresh: PanelRefresh, clients: list[dict[str, Any]],
+                          status: dict[str, dict[str, Any]] | None) -> None:
+        if not self._panel_refresh_is_current(refresh) or refresh.sequence != self._clients_refresh_sequence:
+            return
+        # A newer poll may have finished while the list request was in flight.
+        if status is not None and refresh.sequence > self._status_applied_sequence:
+            self.status_by_uuid = status
+            self._status_applied_sequence = refresh.sequence
+        status = self.status_by_uuid
         self.mcp_runtime.manager.update_catalog(self.config, clients, status)
         self.server_page.active_proxies = self.active_proxy_summaries()
         self.server_page.set_clients(clients, status)
 
     def save_mcp_config(self, config: AgentConfig) -> None:
         config.save()
+        self.credentials_page.current_config = self._adopt_panel_config(config)
+
+    def _adopt_panel_config(self, config: AgentConfig) -> AgentConfig:
+        if PanelRefresh.binding(self.config) != PanelRefresh.binding(config):
+            config = replace(config, terminal_2fa_code="")
+            self.draft_configs = {
+                uuid: replace(draft, terminal_2fa_code="")
+                for uuid, draft in self.draft_configs.items()
+            }
+            self.selected_client = None
+            self.status_timer.stop()
+            with QtCore.QSignalBlocker(self.proxy_page.two_fa_code):
+                # setText also clears the field's undo history.
+                self.proxy_page.two_fa_code.setText("")
         self.config = config
-        self.credentials_page.current_config = config
+        return config
 
     def open_mcp_page(self) -> None:
         self.save_current_proxy_draft()
@@ -1445,32 +1528,37 @@ class MainWindow(FramelessWindow):
         self.refresh_clients()
 
     def refresh_status(self) -> None:
-        def task() -> None:
-            try:
-                client = KomariClient(self.config)
-                status = normalize_latest_status(client.get_latest_status())
-                self.signals.status_loaded.emit(status)
-            except Exception:
-                pass
+        self._refresh_panel(include_clients=False)
 
-        threading.Thread(target=task, daemon=True).start()
-
-    def on_status_loaded(self, status: dict[str, dict[str, Any]]) -> None:
+    def on_status_loaded(self, refresh: PanelRefresh, status: dict[str, dict[str, Any]]) -> None:
+        if not self._panel_refresh_is_current(refresh) or refresh.sequence <= self._status_applied_sequence:
+            return
+        self._status_applied_sequence = refresh.sequence
         self.status_by_uuid = status
         self.mcp_runtime.manager.update_catalog(self.config, self.server_page.clients, status)
         if self.stack.currentWidget() is self.proxy_page:
             self.proxy_page.update_metrics(status)
 
     def start_proxy(self, patch: dict[str, Any]) -> None:
-        if not self.selected_client:
+        selected = self.selected_client
+        if not selected or self._closed or self._login_busy or self.stack.currentWidget() is not self.proxy_page:
             return
-        uuid = str(self.selected_client.get("uuid"))
-        name = str(self.selected_client.get("name") or uuid)
+        binding = PanelRefresh.binding(self.config)
+        login_epoch = self._panel_refresh_floor
+        uuid = str(selected.get("uuid"))
+        name = str(selected.get("name") or uuid)
         port = int(patch.get("ssh_port") or self.config.ssh_port)
         conflict_uuid = self.find_port_conflict(port, uuid)
         if conflict_uuid:
             conflict = self.proxy_servers[conflict_uuid]
             if not self.confirm_port_conflict(port, conflict_uuid, conflict):
+                return
+            # The modal Qt dialog runs an event loop; login/selection may have
+            # changed while the unsubmitted code was still in this action.
+            if (self._closed or self._login_busy or self.selected_client is not selected
+                    or self.stack.currentWidget() is not self.proxy_page
+                    or self._panel_refresh_floor != login_epoch or PanelRefresh.binding(self.config) != binding
+                    or self.proxy_servers.get(conflict_uuid) is not conflict):
                 return
             self.stop_proxy(conflict_uuid)
         if uuid in self.proxy_servers:
@@ -1496,7 +1584,7 @@ class MainWindow(FramelessWindow):
             )
             self.proxy_servers[uuid] = ProxyRuntime(
                 server=server,
-                client=dict(self.selected_client),
+                client=dict(selected),
                 config=proxy_config,
                 running=True,
                 state_text="运行中",
@@ -1534,6 +1622,8 @@ class MainWindow(FramelessWindow):
             return self.draft_configs[uuid]
         runtime = self.proxy_servers.get(uuid)
         if runtime:
+            if PanelRefresh.binding(runtime.config) != PanelRefresh.binding(self.config):
+                return replace(runtime.config, terminal_2fa_code="")
             return runtime.config
         cfg = replace(self.config)
         cfg.public_access = False
@@ -2273,3 +2363,52 @@ def traffic_text(client: dict[str, Any], status: dict[str, Any]) -> str:
     if limit:
         text += f" / {fmt_bytes(limit)}"
     return text
+
+
+def node_telemetry_text(status: dict[str, Any]) -> str:
+    parts = []
+    uptime = status.get("uptime")
+    # Komari's JSON is int64 seconds; zero also represents missing agent data.
+    if type(uptime) is int and 0 < uptime < 2**63:
+        days, remaining = divmod(uptime, 86400)
+        hours, remaining = divmod(remaining, 3600)
+        minutes, seconds = divmod(remaining, 60)
+        units = [f"{value} {unit}" for value, unit in
+                 ((days, "天"), (hours, "小时"), (minutes, "分"), (seconds, "秒")) if value]
+        parts.append("运行 " + " ".join(units[:2]))
+
+    gpu_info = status.get("gpu_detailed_info")
+    if isinstance(gpu_info, list):
+        readings = []
+        extra_count = 0
+        extra_max = 0.0
+        for index, gpu in enumerate(gpu_info, 1):
+            if not isinstance(gpu, dict):
+                continue
+            temp = gpu.get("temperature")
+            # Agent uses zero for unavailable values. The upper bound also
+            # filters corrupt values, infinities and unreasonably wide text.
+            if type(temp) not in (int, float) or not 0 < temp <= 1000:
+                continue
+            if len(readings) >= 3:
+                extra_count += 1
+                extra_max = max(extra_max, temp)
+                continue
+            name = gpu.get("name")
+            name = "".join(c if c.isprintable() else " " for c in name[:64]) if isinstance(name, str) else ""
+            name = " ".join(name.split())
+            if len(name) > 24:
+                name = name[:24] + "…"
+            label = f"GPU {index} ({name})" if name else f"GPU {index}"
+            readings.append(f"{label} {_temperature_text(temp)}")
+        parts.extend(readings)
+        if extra_count:
+            parts.append(f"另 {extra_count} 张 GPU，最高 {_temperature_text(extra_max)}")
+    text = " · ".join(parts)
+    if text and status.get("online") is False:
+        text = "最近上报：" + text
+    return text
+
+
+def _temperature_text(temp: float) -> str:
+    return f"{temp:.2f}".rstrip("0").rstrip(".") + "°C"
