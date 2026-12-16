@@ -19,7 +19,7 @@ from mcp_server import McpRuntime, agent_instructions, validate_password, valida
 from terminal_sessions import (ACTIVE_STATES, CLOSE_REASONS, KEYS, STATUS_LABELS, TerminalError, TerminalManager,
                                TerminalRecoveryAuthError, TerminalRecoveryNodeOffline,
                                TerminalRecoveryNodeStatusUnknown, TerminalRecoveryOutcomeUnknown,
-                               TerminalRecoveryUnsupported)
+                               TerminalRecoveryUnsupported, TerminalWindowLimit)
 from ui_controls import AppCheckBox, AppComboBox, AppLineEdit, AppPlainTextEdit, AppSpinBox, FramelessWindow, TitleBar
 
 
@@ -467,6 +467,8 @@ class RecoverableSessionsDialog(QtWidgets.QDialog):
                 return "offline", None
             except TerminalRecoveryNodeStatusUnknown:
                 return "status_unknown", None
+            except TerminalWindowLimit:
+                return "capacity", None
             except TerminalRecoveryUnsupported:
                 return "unsupported", None
             except TerminalRecoveryAuthError:
@@ -495,12 +497,13 @@ class RecoverableSessionsDialog(QtWidgets.QDialog):
                     "unknown": "终止请求结果不明。先刷新列表核对，不要直接重试。",
                     "offline": "节点当前离线。请到终端页点「刷新服务器」，等节点上线后再恢复。",
                     "status_unknown": "无法确认节点已上线。请到终端页点「刷新服务器」，确认在线后再试。",
+                    "capacity": "已达到活动终端窗口上限。请先断开一个不用的窗口，再试。",
                     "error": "面板操作失败。请刷新列表，确认会话是否仍然存在。",
                 }[outcome]
                 if modifying:
                     self.page.notice.setText(f"{self._server_name}：{message}")
-                if current and outcome in {"offline", "status_unknown"}:
-                    # The detached row is still valid. Re-querying it cannot refresh node status.
+                if current and outcome in {"offline", "status_unknown", "capacity"}:
+                    # These local blocks do not invalidate the detached row.
                     self._set_action_status(message)
                 elif current:
                     self._unsupported = outcome == "unsupported"
@@ -812,6 +815,7 @@ class McpPage(QtWidgets.QWidget):
 
     def load_config(self, config: AgentConfig) -> None:
         if recovery_binding(self.config) != recovery_binding(config):
+            self.two_fa.clear()  # An unsent code belongs to the previous panel/login.
             self._recovery_watches.clear()
             self.notice.clear()
         self.config = config
@@ -896,7 +900,7 @@ class McpPage(QtWidgets.QWidget):
         self.two_fa.clear()
 
         def current_manager() -> bool:
-            return (not self._closed and self.runtime.manager is manager
+            return (not self._closed and self.runtime.http.running and self.runtime.manager is manager
                     and recovery_binding(manager.config) == binding and manager.recovery_generation() == epoch)
 
         def work() -> str | None:
@@ -905,13 +909,15 @@ class McpPage(QtWidgets.QWidget):
             try:
                 result = manager.connect(server_uuid, label=label, two_fa_code=code, actor="gui",
                                          expected_epoch=epoch)
+            except TerminalWindowLimit:
+                return "已达到活动终端窗口上限。请先断开一个不用的窗口，再试。"
             except (TerminalError, OSError):
                 return "未能打开终端。请查看连接详情，并检查节点状态、面板登录和 2FA。"
             return result["message"]
 
         def done(message: str | None) -> None:
             if (message is not None and current_manager() and recovery_binding(self.config) == binding
-                    and self.runtime.http.running and self.servers.currentData() == server_uuid):
+                    and self.servers.currentData() == server_uuid):
                 self.notice.setText(message)
 
         self.run_task(work, done)

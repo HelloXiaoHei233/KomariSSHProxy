@@ -67,11 +67,12 @@ class RecoveryClientTests(unittest.TestCase):
 
     def test_detached_agent_online_probe_only_accepts_selected_boolean_status(self):
         cases = [
-            ({NODE: {"client": NODE, "online": True}}, True),
-            ({NODE: {"online": False}}, False),
-            ({NODE: {"client": "other", "online": True}}, None),
-            ({"other": {"online": True}}, None),
-            ({NODE: {"online": "true"}}, None),
+            ({"client": NODE, "online": True}, True),
+            ({"client": NODE, "online": False}, False),
+            ({"client": "other", "online": True}, None),
+            ({"online": True}, None),
+            ({NODE: {"client": NODE, "online": True}}, None),
+            ({"client": NODE, "online": "true"}, None),
             ({}, None),
         ]
         for result, expected in cases:

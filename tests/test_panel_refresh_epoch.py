@@ -11,7 +11,7 @@ from PyQt6 import QtWidgets
 
 from config import AgentConfig
 from komari_client import KomariError
-from ui import MainWindow
+from ui import MainWindow, ProxyRuntime
 
 
 NODE = "shared-node"
@@ -115,6 +115,75 @@ class PanelRefreshEpochTests(unittest.TestCase):
         self.deliver(old_list, name="Stale catalog", online=False)
         self.check_catalog("Old catalog", True)
         self.assertIn("新账号未登录", self.window.server_page.subtitle.text())
+
+    def open_proxy(self):
+        with (patch.object(self.window, "filtered_logs", return_value=[]),
+              patch.object(self.window, "refresh_status")):
+            self.window.open_proxy_page(self.window.server_page.clients[0])
+
+    def test_account_switch_clears_draft_and_visible_otp_before_cloned_node_starts(self):
+        self.open_proxy()
+        page = self.window.proxy_page
+        page.port.setValue(24680)
+        page.two_fa_code.setText("123456")
+        self.assertEqual(self.window.draft_configs[NODE].terminal_2fa_code, "123456")
+        self.login(replace(self.new, terminal_2fa_code="654321"), "Same UUID, new login", True)
+        self.assertEqual(self.window.config.terminal_2fa_code, "")
+        self.assertEqual(self.window.draft_configs[NODE].terminal_2fa_code, "")
+        self.assertEqual(page.two_fa_code.text(), "")
+        self.assertFalse(page.two_fa_code.isUndoAvailable())
+        self.open_proxy()
+        self.assertEqual(page.port.value(), 24680)
+        self.assertEqual(page.two_fa_code.text(), "")
+        with (patch("ui.LocalSSHProxyServer") as server,
+              patch.object(self.window, "proxy_log_store"),
+              patch.object(self.window, "record_proxy_log"),
+              patch.object(self.window, "persist_ssh_password_default")):
+            page.action_btn.click()
+        server.assert_called_once()
+        started = server.call_args.args[0]
+        self.assertEqual(started.session_token, self.new.session_token)
+        self.assertEqual(started.terminal_2fa_code, "")
+
+    def test_runtime_fallback_keeps_old_proxy_but_never_refills_its_code_after_switch(self):
+        runtime = ProxyRuntime(MagicMock(), {"uuid": NODE, "name": "Old proxy"},
+                               replace(self.old, terminal_2fa_code="123456"), running=True)
+        self.window.proxy_servers[NODE] = runtime
+        self.login(self.new, "Same UUID, new login", True)
+        self.open_proxy()
+        self.assertEqual(self.window.proxy_page.two_fa_code.text(), "")
+        self.assertIs(self.window.proxy_servers[NODE], runtime)
+        self.assertEqual(runtime.config.terminal_2fa_code, "123456")
+        runtime.server.stop.assert_not_called()
+
+    def test_login_during_port_confirmation_prevents_old_code_and_proxy_changes(self):
+        self.open_proxy()
+        page = self.window.proxy_page
+        page.two_fa_code.setText("123456")
+        port = page.port.value()
+        other = ProxyRuntime(MagicMock(), {"uuid": "other", "name": "Existing proxy"},
+                             replace(self.old, ssh_port=port), running=True)
+        self.window.proxy_servers["other"] = other
+
+        def reenter_gui(*args):
+            self.login(self.new, "New login during confirmation", True)
+            self.open_proxy()
+            return True
+
+        with (patch.object(self.window, "confirm_port_conflict", side_effect=reenter_gui) as confirm,
+              patch("ui.LocalSSHProxyServer") as server):
+            page.action_btn.click()
+        confirm.assert_called_once()
+        server.assert_not_called()
+        other.server.stop.assert_not_called()
+        self.assertEqual(page.two_fa_code.text(), "")
+
+    def test_same_binding_preserves_unsubmitted_proxy_code(self):
+        self.open_proxy()
+        self.window.proxy_page.two_fa_code.setText("123456")
+        self.login(replace(self.old, app_theme="dark"), "Same login, unrelated setting", True)
+        self.open_proxy()
+        self.assertEqual(self.window.proxy_page.two_fa_code.text(), "123456")
 
 
 if __name__ == "__main__":

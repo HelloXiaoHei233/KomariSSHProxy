@@ -1,4 +1,5 @@
 """Offline Qt checks for the panel's recoverable-session chooser."""
+from dataclasses import replace
 import os
 from types import SimpleNamespace
 import unittest
@@ -40,9 +41,11 @@ class FakePage(QtWidgets.QWidget):
         self.pending = []
         self.open_window = Mock()
         self.refresh = Mock()
+        self._check_recovery_dialog = Mock()
         self.state = {"connection_id": "local-window-id", "status": "connecting", "resumed_from_panel": True}
         self.runtime = SimpleNamespace(
             http=SimpleNamespace(running=True),
+            assist=SimpleNamespace(running=True),
             manager=SimpleNamespace(config=self.config,
                                     recovery_generation=Mock(return_value=4),
                                     connect=Mock(return_value={"message": "连接请求已提交"}),
@@ -208,6 +211,19 @@ class RecoveryDialogTests(unittest.TestCase):
         self.assertIn("刷新服务器", self.page.notice.text())
         self.assertNotIn(ID, self.dialog.status.text())
 
+    def test_local_window_limit_keeps_the_row_and_gives_local_remedy(self):
+        from terminal_sessions import TerminalWindowLimit
+
+        self.populate()
+        self.manager.resume_recoverable.side_effect = TerminalWindowLimit(ID)
+        self.dialog.resume_btn.click()
+        self.page.finish_task()
+        self.manager.resume_recoverable.assert_called_once()
+        self.manager.list_recoverable.assert_called_once()
+        self.assertEqual(self.dialog._selection(), ID)
+        self.assertIn("窗口上限", self.dialog.status.text())
+        self.assertNotIn(ID, self.dialog.status.text())
+
     def test_switch_during_confirmation_aborts_action(self):
         self.populate()
         def confirm(*_):
@@ -310,6 +326,32 @@ class NewConnectionScopeTests(unittest.TestCase):
             "node-1", label="保留这个备注", two_fa_code="test-code", actor="gui", expected_epoch=4,
         )
         self.assertFalse(self.page.notice.text())
+
+    def test_unsent_code_is_cleared_on_account_or_panel_change(self):
+        for field, value in (("session_token", "new-account"),
+                             ("base_url", "https://new-panel.example")):
+            with self.subTest(field=field):
+                self.manager.connect.reset_mock()
+                self.page.two_fa.setText("test-code")
+                config = replace(self.page.config, **{field: value})
+                self.manager.config = config
+                self.manager.recovery_generation.return_value += 1
+                McpPage.load_config(self.page, config)
+                self.assertFalse(self.page.two_fa.text())
+                self.assertEqual(self.page.label.text(), "保留这个备注")
+                McpPage.connect_terminal(self.page)
+                self.page.finish_task()
+                self.manager.connect.assert_called_once_with(
+                    "node-1", label="保留这个备注", two_fa_code="", actor="gui",
+                    expected_epoch=self.manager.recovery_generation.return_value,
+                )
+
+    def test_preference_update_keeps_unsent_code_for_same_login(self):
+        config = replace(self.page.config, mcp_auto_open=not self.page.config.mcp_auto_open)
+        self.manager.config = config
+        McpPage.load_config(self.page, config)
+        self.assertEqual(self.page.two_fa.text(), "test-code")
+        self.assertEqual(self.page.auto_open.isChecked(), config.mcp_auto_open)
 
     def test_stopped_service_does_not_schedule_or_consume_code(self):
         self.page.runtime.http.running = False

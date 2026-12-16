@@ -71,6 +71,10 @@ class TerminalNotReady(TerminalError):
     """Readiness check failed before any write was attempted."""
 
 
+class TerminalWindowLimit(TerminalError):
+    """The local manager has reached its concurrent window limit."""
+
+
 class TerminalRecoveryAuthError(TerminalError):
     """An authenticated administrator is required for recovery management."""
 
@@ -1056,7 +1060,7 @@ class TerminalManager:
                 raise TerminalError("找不到服务器 UUID；请先调用 list_terminals（需要时 refresh=true）。")
             active = [value for value in self._sessions.values() if value.status in ACTIVE_STATES]
             if len(active) >= MAX_CONNECTIONS:
-                raise TerminalError(f"已达到 {MAX_CONNECTIONS} 个活动窗口上限，请先断开不用的窗口。")
+                raise TerminalWindowLimit(f"已达到 {MAX_CONNECTIONS} 个活动窗口上限，请先断开不用的窗口。")
             before = sum(item.server["uuid"] == server_uuid for item in active)
             self._numbers[server_uuid] = self._numbers.get(server_uuid, 0) + 1
             if recovery is not None:

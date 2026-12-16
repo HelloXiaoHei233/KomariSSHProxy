@@ -1387,7 +1387,7 @@ class MainWindow(FramelessWindow):
         self._checking_history = False
         self._authenticated = True
         self.oauth_callback.stop()
-        self.config = config
+        config = self._adopt_panel_config(config)
         self.mcp_runtime.update_config(config)
         self.mcp_page.load_config(config)
         self.set_theme_mode(self.config.app_theme, persist=False)
@@ -1472,8 +1472,22 @@ class MainWindow(FramelessWindow):
 
     def save_mcp_config(self, config: AgentConfig) -> None:
         config.save()
+        self.credentials_page.current_config = self._adopt_panel_config(config)
+
+    def _adopt_panel_config(self, config: AgentConfig) -> AgentConfig:
+        if PanelRefresh.binding(self.config) != PanelRefresh.binding(config):
+            config = replace(config, terminal_2fa_code="")
+            self.draft_configs = {
+                uuid: replace(draft, terminal_2fa_code="")
+                for uuid, draft in self.draft_configs.items()
+            }
+            self.selected_client = None
+            self.status_timer.stop()
+            with QtCore.QSignalBlocker(self.proxy_page.two_fa_code):
+                # setText also clears the field's undo history.
+                self.proxy_page.two_fa_code.setText("")
         self.config = config
-        self.credentials_page.current_config = config
+        return config
 
     def open_mcp_page(self) -> None:
         self.save_current_proxy_draft()
@@ -1526,15 +1540,25 @@ class MainWindow(FramelessWindow):
             self.proxy_page.update_metrics(status)
 
     def start_proxy(self, patch: dict[str, Any]) -> None:
-        if not self.selected_client:
+        selected = self.selected_client
+        if not selected or self._closed or self._login_busy or self.stack.currentWidget() is not self.proxy_page:
             return
-        uuid = str(self.selected_client.get("uuid"))
-        name = str(self.selected_client.get("name") or uuid)
+        binding = PanelRefresh.binding(self.config)
+        login_epoch = self._panel_refresh_floor
+        uuid = str(selected.get("uuid"))
+        name = str(selected.get("name") or uuid)
         port = int(patch.get("ssh_port") or self.config.ssh_port)
         conflict_uuid = self.find_port_conflict(port, uuid)
         if conflict_uuid:
             conflict = self.proxy_servers[conflict_uuid]
             if not self.confirm_port_conflict(port, conflict_uuid, conflict):
+                return
+            # The modal Qt dialog runs an event loop; login/selection may have
+            # changed while the unsubmitted code was still in this action.
+            if (self._closed or self._login_busy or self.selected_client is not selected
+                    or self.stack.currentWidget() is not self.proxy_page
+                    or self._panel_refresh_floor != login_epoch or PanelRefresh.binding(self.config) != binding
+                    or self.proxy_servers.get(conflict_uuid) is not conflict):
                 return
             self.stop_proxy(conflict_uuid)
         if uuid in self.proxy_servers:
@@ -1560,7 +1584,7 @@ class MainWindow(FramelessWindow):
             )
             self.proxy_servers[uuid] = ProxyRuntime(
                 server=server,
-                client=dict(self.selected_client),
+                client=dict(selected),
                 config=proxy_config,
                 running=True,
                 state_text="运行中",
@@ -1598,6 +1622,8 @@ class MainWindow(FramelessWindow):
             return self.draft_configs[uuid]
         runtime = self.proxy_servers.get(uuid)
         if runtime:
+            if PanelRefresh.binding(runtime.config) != PanelRefresh.binding(self.config):
+                return replace(runtime.config, terminal_2fa_code="")
             return runtime.config
         cfg = replace(self.config)
         cfg.public_access = False

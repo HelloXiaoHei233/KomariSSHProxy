@@ -261,10 +261,11 @@ class KomariClient:
         if not _valid_recovery_key(uuid):
             raise KomariError("请选择有效的节点")
         result = self._recovery_rpc("common:getNodesLatestStatus", {"uuid": uuid}, "查询节点在线状态")
-        row = result.get(uuid) if isinstance(result, dict) else None
-        if not isinstance(row, dict) or row.get("client", uuid) != uuid:
+        # Komari 1.6.2 returns the record directly for a singular "uuid"
+        # argument, and a keyed map only for an unscoped or plural query.
+        if not isinstance(result, dict) or result.get("client") != uuid:
             return None
-        online = row.get("online")
+        online = result.get("online")
         return online if isinstance(online, bool) else None
 
     def get_nodes(self) -> dict[str, Any]:

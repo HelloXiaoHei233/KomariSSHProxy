@@ -33,7 +33,11 @@ class Fixture(BaseHTTPRequestHandler):
     def do_POST(self):
         message = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.rpc_calls.append((self.path, self.headers.get("Cookie"), message))
-        result = [{"uuid": NODE, "request_id": SESSION, "agent_connected": True}]
+        if message["method"] == "common:getNodesLatestStatus":
+            # The singular node filter in Komari 1.6.2 returns the record, not a map.
+            result = {"client": NODE, "online": True}
+        else:
+            result = [{"uuid": NODE, "request_id": SESSION, "agent_connected": False}]
         body = json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -135,11 +139,13 @@ class LoopbackContractTests(unittest.TestCase):
             self.assertEqual(session.bytes_received, len(b"binary reply:fixture"))
             manager.disconnect(session.connection_id)
             self.assertTrue(fixture.terminated.wait(2))
-        self.assertEqual(len(fixture.rpc_calls), 2)
-        for endpoint, cookie, message in fixture.rpc_calls:
+        expected_methods = ["admin:listRecoverableTerminalSessions",
+                            "admin:listRecoverableTerminalSessions", "common:getNodesLatestStatus"]
+        self.assertEqual(len(fixture.rpc_calls), len(expected_methods))
+        for (endpoint, cookie, message), method in zip(fixture.rpc_calls, expected_methods, strict=True):
             self.assertEqual(endpoint, "/api/rpc2")
             self.assertIn(COOKIE, cookie)
-            self.assertEqual(message["method"], "admin:listRecoverableTerminalSessions")
+            self.assertEqual(message["method"], method)
             self.assertEqual(message["params"], {"uuid": NODE})
         [(path, query, cookie)] = fixture.upgrades  # No fallback to a new terminal.
         self.assertEqual(path, f"/api/admin/client/{NODE}/terminal")
